@@ -75,7 +75,7 @@ impl UpstreamClassification {
             || message.contains("model is not available")
             || MODEL_PATH_MISSING.is_match(&message);
 
-        if has_model_not_found_cue {
+        if status == 404 || has_model_not_found_cue {
             return UpstreamClassification::ModelNotFound;
         }
 
