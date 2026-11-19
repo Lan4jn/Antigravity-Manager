@@ -373,6 +373,9 @@ pub async fn handle_generate(
                     &mut wb,
                 );
             }
+            if heal_flags.retried_with_thinking_level_clamped {
+                crate::proxy::pipeline::InboundThinkingPipeline::try_clamp_thinking_level(&mut wb);
+            }
             wb
         };
         // [Signature-Retry] 400 签名错误后的重试：由流水线统一清除签名（包含客户端自带的 thoughtSignature）
@@ -999,7 +1002,13 @@ pub async fn handle_generate(
 
         // [FIX] 403 时优先检测 VALIDATION_REQUIRED 并设置 is_forbidden / validation_block 状态，确保及时提取 URL 与更新 UI
         if status_code == 403 {
-            if let Some(acc_id) = token_manager.get_account_id_by_email(&email) {
+            // 地区不支持属于出口 IP / 代理问题，不能判定为账号封禁
+            if crate::models::account::is_location_unsupported_error(&error_text) {
+                tracing::warn!(
+                    "[Gemini] 403 detected on account {} but identified as location unsupported, skipping forbidden mark",
+                    email
+                );
+            } else if let Some(acc_id) = token_manager.get_account_id_by_email(&email) {
                 if error_text.contains("VALIDATION_REQUIRED")
                     || error_text.contains("verify your account")
                     || error_text.contains("Verify your account")
@@ -1058,8 +1067,8 @@ pub async fn handle_generate(
             retry_after.as_deref(),
         );
 
-        // [Pipeline Auto-Heal] 503 过载 / 400 tool_choice 冲突 / 400 损坏图片：
-        // 三者均是对已转出的 Gemini 报文的原地修复，统一在同账号重试（换号只会重蹈覆车）。
+        // [Pipeline Auto-Heal] 503 过载 / 400 tool_choice 冲突 / 400 思考档位不支持 / 400 损坏图片：
+        // 都是对已转出的 Gemini 报文的原地修复，统一在同账号重试（换号只会重蹈覆车）。
         if let Some(heal) = crate::proxy::pipeline::try_auto_heal(
             &classification,
             status_code,
