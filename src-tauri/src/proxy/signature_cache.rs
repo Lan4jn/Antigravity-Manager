@@ -14,6 +14,14 @@ const MIN_SIGNATURE_LENGTH: usize = 32;
 // Different cache limits for different layers
 const FAMILY_CACHE_LIMIT: usize = 200; // Layer 2: Model family mappings
 const SESSION_CACHE_LIMIT: usize = 1000; // Layer 3: Session-based signatures (largest)
+
+/// 单个会话内保留的最大签名轮次数（spec G4）
+const SESSION_SIGNATURE_HISTORY_LIMIT: usize = 256;
+/// 单个会话内签名 String::capacity() 合计上限（spec G4: 1 MiB）
+const SESSION_SIGNATURE_HISTORY_BYTES: usize = 1024 * 1024;
+/// 单条 reasoning 文本最大允许字节数（128KB）；超出则拒绝缓存（不截断）
+const MAX_REASONING_BYTES: usize = 128 * 1024;
+
 const TOOL_DELETE_QUEUE_CAP: usize = 1024;
 const SESSION_FLOOR_TTL: Duration = Duration::from_secs(3600);
 const TOOL_TOUCH_INTERVAL: Duration = Duration::from_secs(24 * 3600);
@@ -460,11 +468,12 @@ fn tool_sig_delete_sender() -> &'static SyncSender<ToolSigPersistCmd> {
     &persist_senders().delete
 }
 
-/// Cache entry with timestamp for TTL
+/// Cache entry with timestamp for TTL and LRU access
 #[derive(Clone, Debug)]
 struct CacheEntry<T> {
     data: T,
     timestamp: SystemTime,
+    last_accessed: SystemTime,
 }
 
 /// Specialized entry for session-based signatures to track message count
@@ -476,14 +485,40 @@ struct SessionSignatureEntry {
 
 impl<T> CacheEntry<T> {
     fn new(data: T) -> Self {
+        let now = SystemTime::now();
         Self {
             data,
-            timestamp: SystemTime::now(),
+            timestamp: now,
+            last_accessed: now,
         }
+    }
+
+    fn touch(&mut self) {
+        self.last_accessed = SystemTime::now();
     }
 
     fn is_expired(&self) -> bool {
         self.timestamp.elapsed().unwrap_or(Duration::ZERO) > SIGNATURE_TTL
+    }
+}
+
+/// Evict the oldest entries by timestamp when cache exceeds limit,
+/// even if none of the entries are expired yet.
+fn evict_oldest_if_needed<V, F>(cache: &mut HashMap<String, V>, limit: usize, mut get_time: F)
+where
+    F: FnMut(&V) -> SystemTime,
+{
+    if cache.len() <= limit {
+        return;
+    }
+    let excess = cache.len() - limit;
+    let mut items: Vec<(String, SystemTime)> = cache
+        .iter()
+        .map(|(k, v)| (k.clone(), get_time(v)))
+        .collect();
+    items.sort_unstable_by_key(|(_, t)| *t);
+    for (key, _) in items.into_iter().take(excess) {
+        cache.remove(&key);
     }
 }
 
@@ -1064,6 +1099,7 @@ impl SignatureCache {
             if cache.len() > FAMILY_CACHE_LIMIT {
                 let before = cache.len();
                 cache.retain(|_, v| !v.is_expired());
+                evict_oldest_if_needed(&mut cache, FAMILY_CACHE_LIMIT, |v| v.last_accessed);
                 let after = cache.len();
                 if before != after {
                     tracing::debug!(
@@ -1078,9 +1114,10 @@ impl SignatureCache {
 
     /// Get model family for a signature
     pub fn get_signature_family(&self, signature: &str) -> Option<String> {
-        if let Ok(cache) = self.thinking_families.lock() {
-            if let Some(entry) = cache.get(signature) {
+        if let Ok(mut cache) = self.thinking_families.lock() {
+            if let Some(entry) = cache.get_mut(signature) {
                 if !entry.is_expired() {
+                    entry.touch();
                     return Some(entry.data.clone());
                 } else {
                     tracing::debug!("[SignatureCache] Signature family entry expired");
@@ -1088,8 +1125,9 @@ impl SignatureCache {
             }
             let alt = crate::proxy::thinking_store::normalize_signature_for_comparison(signature);
             if alt.as_ref() != signature {
-                if let Some(entry) = cache.get(alt.as_ref()) {
+                if let Some(entry) = cache.get_mut(alt.as_ref()) {
                     if !entry.is_expired() {
+                        entry.touch();
                         return Some(entry.data.clone());
                     }
                 }
@@ -1158,25 +1196,45 @@ impl SignatureCache {
             };
 
             if should_store {
+                // 紧凑存储：消除输入 String 的多余 capacity
+                let compact_sig = signature.as_str().to_owned();
+
                 tracing::debug!(
                     "[SignatureCache] Session {} (msg_count={}) -> storing signature (len={})",
                     session_id,
                     message_count,
-                    signature.len()
+                    compact_sig.len()
                 );
                 entry.data.insert(
                     message_count,
                     SessionSignatureEntry {
-                        signature,
+                        signature: compact_sig,
                         message_count,
                     },
                 );
+
+                // 双预算淘汰（spec G4）：轮次上限 + 字节上限，优先淘汰最早 message_count
+                loop {
+                    let turn_ok = entry.data.len() <= SESSION_SIGNATURE_HISTORY_LIMIT;
+                    let bytes_total: usize =
+                        entry.data.values().map(|e| e.signature.capacity()).sum();
+                    let bytes_ok = bytes_total <= SESSION_SIGNATURE_HISTORY_BYTES;
+                    if turn_ok && bytes_ok {
+                        break;
+                    }
+                    if let Some(&oldest_mc) = entry.data.keys().min() {
+                        entry.data.remove(&oldest_mc);
+                    } else {
+                        break;
+                    }
+                }
             }
 
             // Cleanup when limit is reached (Session cache has largest limit)
             if cache.len() > SESSION_CACHE_LIMIT {
                 let before = cache.len();
                 cache.retain(|_, v| !v.is_expired());
+                evict_oldest_if_needed(&mut cache, SESSION_CACHE_LIMIT, |v| v.last_accessed);
                 let after = cache.len();
                 if before != after {
                     tracing::info!(
@@ -1193,10 +1251,11 @@ impl SignatureCache {
     /// Retrieve the latest thinking signature for a session.
     /// Returns None if not found or expired.
     pub fn get_session_signature(&self, session_id: &str) -> Option<String> {
-        if let Ok(cache) = self.session_signatures.lock() {
+        if let Ok(mut cache) = self.session_signatures.lock() {
             // 1. 精确匹配
-            if let Some(entry) = cache.get(session_id) {
+            if let Some(entry) = cache.get_mut(session_id) {
                 if !entry.is_expired() {
+                    entry.touch();
                     // Find the signature with the maximum message_count (the latest one)
                     if let Some(sig_entry) = entry.data.values().max_by_key(|e| e.message_count) {
                         tracing::debug!(
@@ -1234,9 +1293,10 @@ impl SignatureCache {
         session_id: &str,
         message_count: usize,
     ) -> Option<String> {
-        if let Ok(cache) = self.session_signatures.lock() {
-            if let Some(entry) = cache.get(session_id) {
+        if let Ok(mut cache) = self.session_signatures.lock() {
+            if let Some(entry) = cache.get_mut(session_id) {
                 if !entry.is_expired() {
+                    entry.touch();
                     if let Some(sig_entry) = entry.data.get(&message_count) {
                         tracing::debug!(
                             "[SignatureCache] Session {} (msg_count={}) -> HIT (len={})",
@@ -1255,6 +1315,28 @@ impl SignatureCache {
     /// Store reasoning text for a specific assistant turn in a session
     pub fn cache_session_reasoning(&self, session_id: &str, reasoning: String, turn_index: usize) {
         if reasoning.trim().is_empty() {
+            return;
+        }
+
+        // Prevent excessively large vector allocations from abnormal/malicious turn_index
+        if turn_index > 500 {
+            tracing::warn!(
+                "[SignatureCache] turn_index {} exceeds limit (500) for session {}, ignoring reasoning",
+                turn_index,
+                session_id
+            );
+            return;
+        }
+
+        // P1 目标 1: 超预算 reasoning 前置校验！在任何缓存插入或分配之前拒绝！
+        if reasoning.len() > MAX_REASONING_BYTES {
+            tracing::warn!(
+                "[SignatureCache] Reasoning for session {} turn {} exceeds max bytes ({} > {}), rejecting",
+                session_id,
+                turn_index,
+                reasoning.len(),
+                MAX_REASONING_BYTES
+            );
             return;
         }
 
@@ -1280,13 +1362,15 @@ impl SignatureCache {
                     old_len,
                     reasoning.len()
                 );
-                entry.data[turn_index] = reasoning;
+                // 紧凑存储：消除输入 String 的多余 capacity
+                entry.data[turn_index] = reasoning.as_str().to_owned();
             }
 
             // Session cache cleanup if limit exceeded
             if cache.len() > SESSION_CACHE_LIMIT {
                 let before = cache.len();
                 cache.retain(|_, v| !v.is_expired());
+                evict_oldest_if_needed(&mut cache, SESSION_CACHE_LIMIT, |v| v.last_accessed);
                 let after = cache.len();
                 if before != after {
                     tracing::debug!(
@@ -1301,9 +1385,10 @@ impl SignatureCache {
 
     /// Retrieve reasoning text for a specific assistant turn in a session
     pub fn get_session_reasoning(&self, session_id: &str, turn_index: usize) -> Option<String> {
-        if let Ok(cache) = self.session_reasonings.lock() {
-            if let Some(entry) = cache.get(session_id) {
+        if let Ok(mut cache) = self.session_reasonings.lock() {
+            if let Some(entry) = cache.get_mut(session_id) {
                 if !entry.is_expired() && turn_index < entry.data.len() {
+                    entry.touch();
                     let text = &entry.data[turn_index];
                     if !text.trim().is_empty() {
                         tracing::debug!(
@@ -1870,5 +1955,89 @@ mod tests {
             post_clear_cache.get_tool_signature("sess-async-keep", "call_0"),
             None
         );
+    }
+
+    #[test]
+    fn test_session_signature_single_session_turns_and_bytes_budget() {
+        let cache = SignatureCache::new();
+
+        // 1. 正常签名多轮插入，总轮次超过 SESSION_SIGNATURE_HISTORY_LIMIT 时应限制内部条目数
+        for turn in 1..=(SESSION_SIGNATURE_HISTORY_LIMIT + 10) {
+            let valid_sig = format!("sig_turn_{:04}_{}", turn, "x".repeat(50));
+            cache.cache_session_signature("sess_budget", valid_sig, turn);
+        }
+
+        // 验证内部映射大小不超过 SESSION_SIGNATURE_HISTORY_LIMIT
+        let outer = cache.session_signatures.lock().unwrap();
+        let session_entry = outer.get("sess_budget").expect("session should exist");
+        assert!(session_entry.data.len() <= SESSION_SIGNATURE_HISTORY_LIMIT);
+        // 最旧的第 1 轮应该已被移除
+        assert!(!session_entry.data.contains_key(&1));
+        // 最新的最后一轮应该存在
+        assert!(session_entry
+            .data
+            .contains_key(&(SESSION_SIGNATURE_HISTORY_LIMIT + 10)));
+    }
+
+    #[test]
+    fn test_reasoning_rejects_oversized_without_truncation() {
+        let cache = SignatureCache::new();
+        let huge_reasoning = "r".repeat(MAX_REASONING_BYTES + 100);
+        cache.cache_session_reasoning("sess_trunc", huge_reasoning, 0);
+
+        // 超预算 reasoning 不缓存（不截断），读取返回 None
+        assert_eq!(cache.get_session_reasoning("sess_trunc", 0), None);
+    }
+
+    #[test]
+    fn test_session_cache_active_overcapacity_eviction() {
+        let cache = SignatureCache::new();
+        let sig = "s".repeat(60);
+
+        // 写入 1005 个活跃会话（时间全部未过期）
+        for i in 1..=1005 {
+            let session_id = format!("session_active_{:04}", i);
+            cache.cache_session_signature(&session_id, sig.clone(), 1);
+        }
+
+        let outer = cache.session_signatures.lock().unwrap();
+        // 验证硬上限生效：总长度严格等于 SESSION_CACHE_LIMIT (1000)
+        assert_eq!(outer.len(), SESSION_CACHE_LIMIT);
+        // 最旧的 session_active_0001 至 0005 应该被强制淘汰
+        assert!(!outer.contains_key("session_active_0001"));
+        assert!(!outer.contains_key("session_active_0005"));
+        // 较新的 session 必须存在
+        assert!(outer.contains_key("session_active_1005"));
+    }
+
+    #[test]
+    fn test_session_cache_hit_refreshes_lru() {
+        let cache = SignatureCache::new();
+        let sig = "s".repeat(60);
+
+        // 写入 1000 个会话刚好填满缓存
+        for i in 1..=1000 {
+            let session_id = format!("session_lru_{:04}", i);
+            cache.cache_session_signature(&session_id, sig.clone(), 1);
+        }
+
+        // 模拟读取命中 session_lru_0001，触发 touch() 刷新其 last_accessed
+        assert!(cache.get_session_signature("session_lru_0001").is_some());
+
+        // 再写入一个新会话 session_lru_1001，触发上限 1000 淘汰
+        cache.cache_session_signature("session_lru_1001", sig.clone(), 1);
+
+        let outer = cache.session_signatures.lock().unwrap();
+        assert_eq!(outer.len(), SESSION_CACHE_LIMIT);
+        // 因为 session_lru_0001 刚刚被 touch 过，未被读取的 session_lru_0002 成为最旧项被淘汰！
+        assert!(
+            outer.contains_key("session_lru_0001"),
+            "命中触碰后的 session 必须免于被淘汰！"
+        );
+        assert!(
+            !outer.contains_key("session_lru_0002"),
+            "未触碰的最旧 session 必须被淘汰！"
+        );
+        assert!(outer.contains_key("session_lru_1001"));
     }
 }

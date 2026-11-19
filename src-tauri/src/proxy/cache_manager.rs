@@ -27,6 +27,8 @@ struct ToolsCacheEntry {
     tools_json: String,
     /// 创建/更新时间
     timestamp: Instant,
+    /// 最近访问时间（用于 LRU 淘汰）
+    last_accessed: Instant,
     /// 命中次数
     hit_count: u64,
 }
@@ -57,6 +59,31 @@ pub struct CacheManager {
 impl Default for CacheManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// 当 DashMap 大小超过 limit 且清除过期条目后仍超过 limit 时，
+/// 淘汰时间戳最旧的条目直至 map.len() <= limit。
+///
+/// 注意 DashMap 的操作安全：
+/// 迭代器和 Entry 读锁必须在作用域内完全释放，之后再调用 remove，
+/// 严禁持有 DashMap shard 读锁的同时调用 remove，否则会导致死锁。
+fn evict_oldest_dashmap<V, T: Ord, F>(map: &DashMap<String, V>, limit: usize, mut get_time: F)
+where
+    F: FnMut(&V) -> T,
+{
+    while map.len() > limit {
+        let oldest_key = {
+            let iter = map.iter();
+            iter.min_by_key(|entry| get_time(entry.value()))
+                .map(|entry| entry.key().clone())
+        };
+
+        if let Some(key) = oldest_key {
+            map.remove(&key);
+        } else {
+            break;
+        }
     }
 }
 
@@ -112,6 +139,7 @@ impl CacheManager {
             }
             if let Some(mut e) = self.tools_cache.get_mut(raw_hash) {
                 e.hit_count += 1;
+                e.last_accessed = Instant::now();
             }
             tracing::debug!(
                 "[CacheManager:Tools] HIT hash={}",
@@ -146,9 +174,11 @@ impl CacheManager {
 
     /// 存入 Tools: raw → processed tools JSON
     pub fn cache_tools(&self, raw_hash: String, tools_json: String) {
+        let now = Instant::now();
         let entry = ToolsCacheEntry {
             tools_json,
-            timestamp: Instant::now(),
+            timestamp: now,
+            last_accessed: now,
             hit_count: 0,
         };
 
@@ -162,6 +192,7 @@ impl CacheManager {
             let before = self.tools_cache.len();
             self.tools_cache
                 .retain(|_, v| !Self::is_expired(v.timestamp, TOOLS_CACHE_TTL));
+            evict_oldest_dashmap(&self.tools_cache, TOOLS_CACHE_LIMIT, |v| v.last_accessed);
             let after = self.tools_cache.len();
             if before != after {
                 tracing::debug!(
@@ -228,6 +259,7 @@ impl CacheManager {
         }
         tracing::info!("[CacheManager] Tools cache cleared");
     }
+
 }
 
 // ===== Global Singleton =====
@@ -338,5 +370,96 @@ mod tests {
         let stats = cm.get_layer_stats();
         assert_eq!(stats.tools_total, 0);
         assert_eq!(stats.active_tools_entries, 0);
+    }
+
+    #[test]
+    fn test_tools_cache_capacity_limit_lru() {
+        let cm = CacheManager::new();
+
+        cm.cache_tools("tools_oldest".to_string(), "{}".to_string());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        for i in 0..TOOLS_CACHE_LIMIT {
+            cm.cache_tools(format!("tools_{}", i), format!("{{\"id\": {}}}", i));
+        }
+
+        let stats = cm.get_layer_stats();
+        assert_eq!(stats.active_tools_entries, TOOLS_CACHE_LIMIT);
+        assert_eq!(cm.lookup_tools("tools_oldest"), None);
+
+        let newest_key = format!("tools_{}", TOOLS_CACHE_LIMIT - 1);
+        assert!(cm.lookup_tools(&newest_key).is_some());
+    }
+
+    #[test]
+    fn test_dashmap_concurrent_writes_capacity_convergence() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let cm = Arc::new(CacheManager::new());
+        let num_threads = 8;
+        let writes_per_thread = 100; // 并发写入 800 项，超过工具缓存上限
+        let barrier = Arc::new(Barrier::new(num_threads));
+
+        let mut handles = Vec::new();
+        for thread_idx in 0..num_threads {
+            let cm_clone = cm.clone();
+            let barrier_clone = barrier.clone();
+            handles.push(thread::spawn(move || {
+                // 等待所有工作线程就绪后同时发起并发写入
+                barrier_clone.wait();
+                for i in 0..writes_per_thread {
+                    let key = format!("th_{}_k_{}", thread_idx, i);
+                    cm_clone.cache_tools(key, format!("{{\"tool\": {}}}", i));
+                }
+            }));
+        }
+
+        // 真实超时机制：利用 mpsc 通道在 10 秒超时内等待全部线程 join，超时即暴露死锁
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let monitor_handle = std::thread::spawn(move || {
+            for h in handles {
+                h.join().expect("Worker thread panicked");
+            }
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("Deadlock detected in concurrent DashMap writes: threads did not finish within 10s timeout!");
+        monitor_handle.join().expect("Monitor thread panicked");
+
+        let stats = cm.get_layer_stats();
+        assert!(
+            stats.active_tools_entries <= TOOLS_CACHE_LIMIT,
+            "Tools cache must converge: {} <= {}",
+            stats.active_tools_entries,
+            TOOLS_CACHE_LIMIT
+        );
+    }
+
+    #[test]
+    fn test_tools_cache_true_lru_access_promotes_entry() {
+        let cm = CacheManager::new();
+
+        cm.cache_tools("tools_a".to_string(), "{}".to_string());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        cm.cache_tools("tools_b".to_string(), "{}".to_string());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+
+        // 访问 tools_a，使其活跃时间戳更新为最新
+        assert!(cm.lookup_tools("tools_a").is_some());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+
+        // 填充至超出 TOOLS_CACHE_LIMIT (超限 1 项)
+        for i in 0..(TOOLS_CACHE_LIMIT - 1) {
+            cm.cache_tools(format!("tools_fill_{}", i), "{}".to_string());
+        }
+
+        let stats = cm.get_layer_stats();
+        assert_eq!(stats.active_tools_entries, TOOLS_CACHE_LIMIT);
+        // tools_a 被访问过，因此未被访问的 tools_b 比 tools_a 先被淘汰
+        assert_eq!(cm.lookup_tools("tools_b"), None);
+        assert!(cm.lookup_tools("tools_a").is_some());
     }
 }

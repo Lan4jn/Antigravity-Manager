@@ -378,7 +378,7 @@ pub fn build_token_error_headers<'a>(
 }
 
 /// 首轮获取账号失败（网关账号池冷却 vs 无可用账号）的统一状态码裁决：
-/// - 网关账号池全员冷却（`is_internal_gateway_exhaustion`）返回 `429 TOO_MANY_REQUESTS`；
+/// - 网关账号池明确限流或冷却时返回 `429 TOO_MANY_REQUESTS`；
 /// - 其余无可用账号或刷新失败返回 `503 SERVICE_UNAVAILABLE`。
 pub fn resolve_token_error_status(error_text: &str) -> axum::http::StatusCode {
     let lower = error_text.to_lowercase();
@@ -386,9 +386,15 @@ pub fn resolve_token_error_status(error_text: &str) -> axum::http::StatusCode {
         crate::proxy::pipeline::policy::UpstreamClassification::is_internal_gateway_exhaustion(
             &lower,
         );
-    if is_exhausted
+    let explicit_pool_cooldown = (lower.contains("all accounts")
+        && (lower.contains("rate-limited")
+            || lower.contains("rate_limited")
+            || lower.contains("limited")
+            || lower.contains("cooldown")))
+        || lower.contains("all candidate accounts temporarily suspended for model");
+    if explicit_pool_cooldown || (is_exhausted
         && !lower.contains("no accounts available")
-        && !lower.contains("no available accounts")
+        && !lower.contains("no available accounts"))
     {
         axum::http::StatusCode::TOO_MANY_REQUESTS
     } else {
@@ -476,7 +482,14 @@ pub fn check_outdated_user_agent_issue_with_lang(
 ) -> Option<(String, String, String, &'static str, &'static str)> {
     let lower_err = error_text.to_lowercase();
     let is_suspended_pool = lower_err.contains("temporarily suspended for model");
-    let is_not_found = is_model_not_found_error(status_code, error_text) || is_suspended_pool;
+    // 网关代答不对应上游账号，也不应被旧 UA 诊断覆盖；保留熔断池既有诊断。
+    if !is_suspended_pool && crate::proxy::common::model_gate::is_gateway_self_answer(error_text) {
+        return None;
+    }
+    // UA 门禁候选不等于模型缺失：通用 404 也可诊断明确过时的自定义 UA。
+    let is_not_found = status_code == 404
+        || is_model_not_found_error(status_code, error_text)
+        || is_suspended_pool;
     let is_forbidden = status_code == 403
         || lower_err.contains("permission_denied")
         || lower_err.contains("forbidden");
@@ -1221,6 +1234,28 @@ mod retry_after_tests {
     }
 
     #[test]
+    fn token_error_status_distinguishes_explicit_cooldown_from_empty_pool() {
+        use axum::http::StatusCode;
+        for error in [
+            "All accounts rate-limited. Cooldown wait 27s.",
+            "All accounts limited. Wait 30s.",
+            "All candidate accounts temporarily suspended for model: example",
+        ] {
+            assert_eq!(resolve_token_error_status(error), StatusCode::TOO_MANY_REQUESTS, "{error}");
+        }
+        for error in [
+            "No accounts available",
+            "No accounts available with quota for model: example",
+            "Token pool is empty",
+            "All accounts failed to refresh",
+            "All accounts unhealthy",
+        ] {
+            assert_eq!(resolve_token_error_status(error), StatusCode::SERVICE_UNAVAILABLE, "{error}");
+        }
+        assert!(crate::proxy::pipeline::policy::UpstreamClassification::is_internal_gateway_exhaustion("no accounts available"));
+    }
+
+    #[test]
     fn test_build_dual_track_error_network_error() {
         let raw_err =
             "HTTP request failed at https://alkalicognition.googleapis.com: failed to connect";
@@ -1412,6 +1447,39 @@ mod retry_after_tests {
     }
 
     #[test]
+    fn generic_404_ua_gate_does_not_change_model_classification() {
+        let generic = "project not found; route /models/example";
+        let legacy = "antigravity/4.3.0 darwin/arm64";
+        let modern = "antigravity/hub/9999.0.0 (aidev_client; os_type=windows; arch=amd64; cl=1008300195)";
+        let diagnosis = check_outdated_user_agent_issue_with_lang(
+            "example", 404, generic, Some(legacy), Some("en"),
+        );
+        assert_eq!(diagnosis.map(|item| item.4), Some("outdated_user_agent"));
+        assert!(check_outdated_user_agent_issue_with_lang(
+            "example", 404, generic, Some(modern), Some("en"),
+        ).is_none());
+        assert_eq!(
+            crate::proxy::pipeline::policy::UpstreamClassification::classify(404, generic, None),
+            crate::proxy::pipeline::policy::UpstreamClassification::OtherClientError(404),
+        );
+        assert!(check_outdated_user_agent_issue_with_lang(
+            "example", 403, "permission denied", Some(legacy), Some("en"),
+        ).is_some());
+        assert!(check_outdated_user_agent_issue_with_lang(
+            "example", 429, "resource exhausted", Some(legacy), Some("en"),
+        ).is_none());
+        for self_answer in ["model not exist", "no quota accounts"] {
+            assert!(check_outdated_user_agent_issue_with_lang(
+                "example", 404, self_answer, Some(legacy), Some("en"),
+            ).is_none());
+        }
+        let suspended = "All candidate accounts temporarily suspended for model: example";
+        assert_eq!(check_outdated_user_agent_issue_with_lang(
+            "example", 503, suspended, None, Some("en"),
+        ).map(|item| item.4), Some("model_pool_suspended"));
+    }
+
+    #[test]
     fn test_check_outdated_user_agent_issue_detects_low_version_hub_ua() {
         // 具有官方 Hub 签名，但版本号 (2.11.0) 低于当前推荐默认基准 (OFFICIAL_HUB_VERSION 2.32.1)
         let low_hub_ua =
@@ -1445,8 +1513,15 @@ mod retry_after_tests {
             raw_404,
             Some(modern_ua),
         );
-        // 现代 Hub UA 不应误判为 outdated_user_agent，正常走 model_not_found
-        assert_eq!(res["error"]["code"], "model_not_found");
+        // 通用 404 不误判旧 UA，也不归因模型缺失；保留上游原始信息。
+        assert_eq!(res["error"]["code"], "upstream_error");
+        assert_eq!(res["error"]["upstream_error"]["status"], 404);
+        assert_eq!(res["error"]["upstream_error"]["response"]["error"]["status"], "NOT_FOUND");
+        assert_eq!(res["error"]["message"], "Requested entity was not found.");
+        let explicit = build_dual_track_error_with_ua(
+            "claude", 404, "gemini-non-existent", "model not found", Some(modern_ua),
+        );
+        assert_eq!(explicit["error"]["code"], "model_not_found");
     }
 
     #[test]

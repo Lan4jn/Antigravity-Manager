@@ -504,6 +504,11 @@ pub fn simplify_payload_json(value: &Value) -> Value {
         "error",
         "gateway_error",
         "upstream_error",
+        "bytes_forwarded",
+        "bytes_captured",
+        "stream_capture_status",
+        "stream_capture_error",
+        "stream_termination_reason",
         "type",
         "code",
         "status",
@@ -756,6 +761,40 @@ pub fn apply_storage_mode_to_body(raw: Option<String>, mode: &str) -> Option<Str
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[test]
+    fn storage_modes_preserve_stream_diagnostics_and_structured_content() {
+        let body = serde_json::json!({
+            "content": "完整🦀".repeat(10_000),
+            "bytes_forwarded": 1234,
+            "bytes_captured": 1000,
+            "stream_capture_status": "failed",
+            "stream_capture_error": "write failed",
+            "stream_termination_reason": "upstream_error",
+            "upstream_error": "connection reset",
+            "_timing": {"stream_s": 0.5, "total_s": 0.75}
+        });
+        for mode in ["simple", "full"] {
+            let stored = apply_storage_mode_to_body(Some(body.to_string()), mode).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&stored).unwrap(), body);
+        }
+    }
+
+    #[test]
+    fn storage_modes_bound_plain_text_only_in_simple_mode() {
+        let body = "原文🦀".repeat(4000);
+        let simple = apply_storage_mode_to_body(Some(body.clone()), "simple").unwrap();
+        assert!(simple.starts_with(&body.chars().take(8000).collect::<String>()));
+        assert!(simple.len() < body.len());
+        assert_eq!(
+            simple,
+            format!("{}…", body.chars().take(8000).collect::<String>())
+        );
+        assert_eq!(
+            apply_storage_mode_to_body(Some(body.clone()), "full"),
+            Some(body)
+        );
+    }
 
     #[test]
     fn redacts_api_keys_but_keeps_session_markers() {

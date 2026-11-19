@@ -16,6 +16,106 @@ const MAX_REQUEST_LOG_SIZE: usize = 100 * 1024 * 1024; // 100MB
 const MAX_RESPONSE_LOG_SIZE: usize = 100 * 1024 * 1024; // 100MB for image responses
 const MAX_LOGGED_FIELD_CHARS: usize = 500;
 
+// Parse spilled captures incrementally; consolidated output can still grow with content.
+trait ReadSeek: std::io::Read + std::io::Seek {}
+impl<T: std::io::Read + std::io::Seek> ReadSeek for T {}
+#[cfg(test)]
+static TEST_FAIL_SPILL_WRITE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct StreamCapture {
+    memory: Vec<u8>,
+    file: Option<std::fs::File>,
+    threshold: usize,
+    limit: usize,
+    captured: usize,
+    truncated: bool,
+    error: Option<std::io::Error>,
+    #[cfg(test)]
+    fail_write: bool,
+}
+
+impl StreamCapture {
+    fn new(threshold: usize, limit: usize) -> Self {
+        Self {
+            memory: Vec::new(),
+            file: None,
+            threshold,
+            limit,
+            captured: 0,
+            truncated: false,
+            error: None,
+            #[cfg(test)]
+            fail_write: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        use std::io::Write;
+        if self.error.is_some() || self.truncated {
+            return;
+        }
+        if chunk.len() > self.limit.saturating_sub(self.captured) {
+            self.truncated = true;
+            return;
+        }
+        if self.file.is_none() && self.memory.len().saturating_add(chunk.len()) > self.threshold {
+            match tempfile::tempfile().and_then(|mut f| {
+                f.write_all(&self.memory)?;
+                Ok(f)
+            }) {
+                Ok(f) => {
+                    self.file = Some(f);
+                    self.memory = Vec::new();
+                }
+                Err(e) => {
+                    self.error = Some(e);
+                    self.memory = Vec::new();
+                    return;
+                }
+            }
+        }
+        if let Some(file) = self.file.as_mut() {
+            #[cfg(test)]
+            if self.fail_write || TEST_FAIL_SPILL_WRITE.load(std::sync::atomic::Ordering::SeqCst) {
+                self.error = Some(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "injected spill write failure",
+                ));
+                return;
+            }
+            if let Err(e) = file.write_all(chunk) {
+                self.error = Some(e);
+                return;
+            }
+        } else {
+            self.memory.extend_from_slice(chunk);
+        }
+        self.captured += chunk.len();
+    }
+
+    fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+    #[cfg(test)]
+    fn is_spilled(&self) -> bool {
+        self.file.is_some()
+    }
+
+    fn finish(mut self) -> std::io::Result<Box<dyn ReadSeek + Send>> {
+        use std::io::{Seek, SeekFrom};
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        if let Some(mut file) = self.file.take() {
+            file.seek(SeekFrom::Start(0))?;
+            Ok(Box::new(file))
+        } else {
+            Ok(Box::new(std::io::Cursor::new(self.memory)))
+        }
+    }
+}
+
 async fn next_chunk_while_receiver_open<S, T>(
     stream: &mut S,
     tx: &tokio::sync::mpsc::Sender<T>,
@@ -1223,17 +1323,33 @@ pub async fn monitor_middleware(
 
         tokio::spawn(async move {
             let stream_start = std::time::Instant::now();
-            let mut all_stream_data = Vec::new();
+            let mut capture = StreamCapture::new(1024 * 1024, MAX_RESPONSE_LOG_SIZE);
             let mut last_few_bytes = Vec::new();
             let mut first_chunk_elapsed_ms: Option<f64> = None;
+            let mut bytes_forwarded = 0usize;
+            let mut upstream_error: Option<String> = None;
+            let mut client_disconnected = false;
 
-            while let Some(chunk_res) = next_chunk_while_receiver_open(&mut stream, &tx).await {
+            loop {
+                let chunk_res = tokio::select! {
+                    biased;
+                    _ = tx.closed() => { client_disconnected = true; break; }
+                    item = stream.next() => match item {
+                        Some(item) => item,
+                        None => break,
+                    },
+                };
                 if let Ok(chunk) = chunk_res {
                     if first_chunk_elapsed_ms.is_none() && !chunk.is_empty() {
                         first_chunk_elapsed_ms =
                             Some(start_instant.elapsed().as_secs_f64() * 1000.0);
                     }
-                    all_stream_data.extend_from_slice(&chunk);
+                    if tx.send(Ok::<_, axum::Error>(chunk.clone())).await.is_err() {
+                        client_disconnected = true;
+                        break;
+                    }
+                    bytes_forwarded += chunk.len();
+                    capture.push(&chunk);
 
                     if chunk.len() > 8192 {
                         last_few_bytes = chunk.slice(chunk.len() - 8192..).to_vec();
@@ -1243,13 +1359,10 @@ pub async fn monitor_middleware(
                             last_few_bytes.drain(0..last_few_bytes.len() - 8192);
                         }
                     }
-                    if tx.send(Ok::<_, axum::Error>(chunk)).await.is_err() {
-                        break;
-                    }
                 } else if let Err(e) = chunk_res {
-                    if tx.send(Err(axum::Error::new(e))).await.is_err() {
-                        break;
-                    }
+                    upstream_error = Some(e.to_string());
+                    let _ = tx.send(Err(axum::Error::new(e))).await;
+                    break;
                 }
             }
             drop(stream);
@@ -1343,8 +1456,25 @@ pub async fn monitor_middleware(
             );
             log.response_headers = serde_json::to_string(&Value::Object(headers_map.clone())).ok();
 
+            // A logging failure must not affect bytes already sent to the client.
+            use std::io::{BufRead, Read, Seek, SeekFrom};
+            let capture_len = capture.captured;
+            let capture_truncated = capture.is_truncated();
+            let mut capture_failed = false;
+            let source = match capture.finish() {
+                Ok(source) => source,
+                Err(e) => {
+                    capture_failed = true;
+                    tracing::warn!("Stream capture failed: {}", e);
+                    Box::new(std::io::Cursor::new(Vec::<u8>::new())) as Box<dyn ReadSeek + Send>
+                }
+            };
+            let mut lines_reader = std::io::BufReader::new(source);
+            if capture_truncated {
+                tracing::warn!("Stream capture exceeded logging limit; response log is incomplete");
+            }
             // Parse and consolidate stream data into readable format
-            if let Ok(full_response) = std::str::from_utf8(&all_stream_data) {
+            {
                 let mut thinking_content = String::new();
                 let mut response_content = String::new();
                 let mut thinking_signature = String::new();
@@ -1352,7 +1482,18 @@ pub async fn monitor_middleware(
                 let mut cached_tokens: Option<u32> = None;
                 let mut reasoning_tokens: Option<u32> = None;
 
-                for line in full_response.lines() {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match lines_reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(e) => {
+                            capture_failed = true;
+                            tracing::warn!("Stream capture read failed: {}", e);
+                            break;
+                        }
+                    }
                     if !line.starts_with("data: ") {
                         continue;
                     }
@@ -1844,7 +1985,7 @@ pub async fn monitor_middleware(
                 }
 
                 // 🌟 构建统一的满血简要版响应报文 (包含网关权威签名回填与确定性 Tool ID)
-                let consolidated = build_canonical_consolidated_response(
+                let mut consolidated = build_canonical_consolidated_response(
                     thinking_content,
                     thinking_signature,
                     response_content,
@@ -1859,24 +2000,83 @@ pub async fn monitor_middleware(
                     },
                 );
 
-                if consolidated
+                let has_content = consolidated
                     .as_object()
-                    .map(|m| m.is_empty())
-                    .unwrap_or(true)
-                {
-                    // Fallback: store raw SSE data if parsing failed
-                    log.response_body = Some(full_response.to_string());
-                } else {
-                    log.response_body = Some(
-                        serde_json::to_string_pretty(&consolidated)
-                            .unwrap_or_else(|_| full_response.to_string()),
+                    .map(|m| !m.is_empty())
+                    .unwrap_or(false);
+                if let Some(obj) = consolidated.as_object_mut() {
+                    obj.insert("bytes_forwarded".into(), serde_json::json!(bytes_forwarded));
+                    obj.insert("bytes_captured".into(), serde_json::json!(capture_len));
+                    let termination = if upstream_error.is_some() {
+                        "upstream_error"
+                    } else if client_disconnected {
+                        "client_cancelled"
+                    } else if capture_truncated {
+                        "truncated"
+                    } else {
+                        "normal_eof"
+                    };
+                    let status = if capture_failed {
+                        "failed"
+                    } else if capture_truncated {
+                        "truncated"
+                    } else if client_disconnected || upstream_error.is_some() {
+                        "partial"
+                    } else {
+                        "completed"
+                    };
+                    obj.insert(
+                        "stream_termination_reason".into(),
+                        serde_json::json!(termination),
                     );
+                    obj.insert("stream_capture_status".into(), serde_json::json!(status));
+                    if let Some(ref error) = upstream_error {
+                        obj.insert("upstream_error".into(), serde_json::json!(error));
+                    }
+                    if capture_failed {
+                        obj.insert(
+                            "stream_capture_error".into(),
+                            serde_json::json!("capture or read failed"),
+                        );
+                    }
                 }
-            } else {
-                log.response_body = Some(format!(
-                    "[Binary Stream Data: {} bytes]",
-                    all_stream_data.len()
+                let serialized = if !has_content
+                    && !capture_failed
+                    && !capture_truncated
+                    && !client_disconnected
+                    && upstream_error.is_none()
+                {
+                    None
+                } else {
+                    serde_json::to_string_pretty(&consolidated).ok()
+                };
+                log.response_body = Some(match serialized {
+                    Some(body) => body,
+                    None => {
+                        let mut raw = String::new();
+                        if lines_reader
+                            .seek(SeekFrom::Start(0))
+                            .and_then(|_| lines_reader.read_to_string(&mut raw))
+                            .is_ok()
+                        {
+                            raw
+                        } else {
+                            capture_failed = true;
+                            format!("[Binary or unreadable Stream Data: {} bytes]", capture_len)
+                        }
+                    }
+                });
+            }
+
+            if let Some(ref error) = upstream_error {
+                log.error = Some(format!("Upstream error during stream: {}", error));
+            } else if client_disconnected {
+                log.error = Some(format!(
+                    "Client disconnected prematurely after {} bytes",
+                    bytes_forwarded
                 ));
+            } else if capture_failed {
+                log.error = Some("Stream capture failed".to_string());
             }
 
             // Fallback token extraction from tail if not already extracted
@@ -1906,7 +2106,7 @@ pub async fn monitor_middleware(
                 }
             }
 
-            if log.status >= 400 {
+            if log.status >= 400 && log.error.is_none() {
                 log.error = Some("Stream Error or Failed".to_string());
             }
 
@@ -2062,6 +2262,183 @@ pub async fn monitor_middleware(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stream_capture_spills_and_preserves_data_under_limit() {
+        let mut capture = super::StreamCapture::new(4, 12);
+        capture.push(b"abc");
+        assert!(!capture.is_spilled());
+        capture.push(b"defgh");
+        assert!(capture.is_spilled());
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut capture.finish().unwrap(), &mut bytes).unwrap();
+        assert_eq!(bytes, b"abcdefgh");
+    }
+
+    #[test]
+    fn stream_capture_stops_at_limit_without_restarting() {
+        let mut capture = super::StreamCapture::new(4, 8);
+        capture.push(b"abcde");
+        capture.push(b"fghi");
+        capture.push(b"j");
+        assert!(capture.is_truncated());
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut capture.finish().unwrap(), &mut bytes).unwrap();
+        assert_eq!(bytes, b"abcde");
+    }
+
+    #[test]
+    fn stream_capture_reports_injected_spill_write_failure() {
+        let mut capture = super::StreamCapture::new(1, 32);
+        capture.push(b"ab");
+        assert!(capture.is_spilled());
+        capture.fail_write = true;
+        capture.push(b"c");
+        assert!(capture.finish().is_err());
+    }
+
+    static STREAM_FIXTURE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn exercise_stream_fixture(mode: &str) {
+        use axum::{routing::get, Router};
+        use futures::{stream, StreamExt};
+        use std::sync::{atomic::Ordering, Arc};
+        use tower::ServiceExt;
+
+        let _guard = STREAM_FIXTURE_LOCK.lock().await;
+        let _dir = crate::proxy::monitor::prompt_log_tests::TestDataDir::new();
+        let _ = crate::modules::proxy_db::init_db();
+        let monitor = Arc::new(crate::proxy::monitor::ProxyMonitor::new(10, None));
+        monitor.set_enabled(true);
+        monitor.set_capture_health_logs(true);
+        let state = crate::proxy::server::AppState::create_test_state(monitor);
+        let url = format!("/monitor_fixture_{}", uuid::Uuid::new_v4());
+        let kind = mode.to_owned();
+        let injection = mode == "write_failure";
+        struct ResetInjection;
+        impl Drop for ResetInjection {
+            fn drop(&mut self) {
+                super::TEST_FAIL_SPILL_WRITE.store(false, Ordering::SeqCst);
+            }
+        }
+        let _reset = ResetInjection;
+        super::TEST_FAIL_SPILL_WRITE.store(injection, Ordering::SeqCst);
+        let app = Router::new()
+            .route(
+                &url,
+                get(move || {
+                    let kind = kind.clone();
+                    async move {
+                        let initial = axum::body::Bytes::from_static(
+                            b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
+                        );
+                        let mut items: Vec<Result<axum::body::Bytes, std::io::Error>> =
+                            vec![Ok(initial)];
+                        if kind == "upstream_error" {
+                            items.push(Err(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionReset,
+                                "fixture upstream error",
+                            )));
+                        } else if kind == "write_failure" {
+                            items.push(Ok(axum::body::Bytes::from(vec![b'x'; 1024 * 1024 + 1])));
+                            items.push(Ok(axum::body::Bytes::from_static(b"after-spill")));
+                        }
+                        let base = stream::iter(items);
+                        let body = if kind == "cancel" {
+                            axum::body::Body::from_stream(base.chain(stream::pending()))
+                        } else {
+                            axum::body::Body::from_stream(base)
+                        };
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            body,
+                        )
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                super::monitor_middleware,
+            ));
+        let req = axum::http::Request::builder()
+            .uri(&url)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        let mut body = response.into_body().into_data_stream();
+        assert!(body.next().await.unwrap().is_ok());
+        if mode == "cancel" {
+            drop(body);
+        } else {
+            let mut saw_error = false;
+            let mut after_spill = false;
+            while let Some(item) = body.next().await {
+                match item {
+                    Ok(bytes) => {
+                        if bytes.as_ref() == b"after-spill" {
+                            after_spill = true;
+                        }
+                    }
+                    Err(_) => {
+                        saw_error = true;
+                    }
+                }
+            }
+            assert_eq!(saw_error, mode == "upstream_error");
+            if injection {
+                assert!(
+                    after_spill,
+                    "logging failure must not truncate client output"
+                );
+            }
+        }
+        let mut detail = None;
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            if let Ok(logs) = crate::modules::proxy_db::get_logs_filtered(&url, false, 5, 0) {
+                if let Some(log) = logs.iter().find(|entry| entry.url == url) {
+                    if let Ok(entry) = crate::modules::proxy_db::get_log_detail(&log.id) {
+                        if entry.response_body.is_some() {
+                            detail = Some(entry);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let entry = detail.expect("monitor must persist fixture log");
+        let body: serde_json::Value =
+            serde_json::from_str(entry.response_body.as_deref().unwrap()).unwrap();
+        let expected = match mode {
+            "cancel" => "client_cancelled",
+            "upstream_error" => "upstream_error",
+            _ => "normal_eof",
+        };
+        assert_eq!(body["stream_termination_reason"], expected);
+        let status = match mode {
+            "cancel" | "upstream_error" => "partial",
+            "write_failure" => "failed",
+            _ => "completed",
+        };
+        assert_eq!(body["stream_capture_status"], status);
+    }
+
+    #[tokio::test]
+    async fn stream_fixture_normal_eof_is_not_cancelled() {
+        exercise_stream_fixture("normal").await;
+    }
+    #[tokio::test]
+    async fn stream_fixture_disconnect_is_partial() {
+        exercise_stream_fixture("cancel").await;
+    }
+    #[tokio::test]
+    async fn stream_fixture_upstream_error_is_partial() {
+        exercise_stream_fixture("upstream_error").await;
+    }
+    #[tokio::test]
+    async fn stream_fixture_spill_write_failure_still_forwards() {
+        exercise_stream_fixture("write_failure").await;
+    }
+
     use super::next_chunk_while_receiver_open;
     use futures::stream;
     use std::sync::{

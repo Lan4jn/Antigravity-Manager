@@ -45,20 +45,37 @@ impl UpstreamClassification {
             return UpstreamClassification::InternalGatewayMessage;
         }
 
-        // 2. 判定模型不存在 (广义模式匹配：无论 status 是 404, 400 还是上游服务端抛出的 500/503)
-        let has_model_not_found_cue = lower.contains("model not found")
-            || lower.contains("unknown model")
-            || lower.contains("does not exist")
-            || lower.contains("is not found")
-            || lower.contains("unsupported model")
-            || lower.contains("not found for api version")
-            || lower.contains("publisher model")
-            || lower.contains("model_not_found")
-            || lower.contains("no such model")
-            || lower.contains("invalid model")
-            || lower.contains("model is not available");
+        // 429/529 优先按状态归为限流；模型名称上下文不能覆盖限流状态。
+        if status == 429 || status == 529 {
+            let delay = crate::proxy::upstream::retry::parse_retry_delay(body, retry_after_header)
+                .map(|ms| ms.saturating_add(999) / 1000);
+            return UpstreamClassification::RateLimited { retry_after: delay };
+        }
 
-        if status == 404 || has_model_not_found_cue {
+        // 通用 404 可能来自项目或端点；模型路径与缺失谓词必须直接相邻。
+        static MODEL_PATH_MISSING: once_cell::sync::Lazy<regex::Regex> =
+            once_cell::sync::Lazy::new(|| {
+                regex::Regex::new(r#"models/[^\s'";,]+['"]?\s+(?:(?:was|is)\s+)?(?:not found|does not exist)"#)
+                    .expect("valid model-missing pattern")
+            });
+        let parsed: Option<serde_json::Value> = serde_json::from_str(body).ok();
+        let message = parsed
+            .as_ref()
+            .and_then(|v| v.get("error").and_then(|e| e.get("message")).or_else(|| v.get("message")))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(body)
+            .to_lowercase();
+        let has_model_not_found_cue = message.contains("model not found")
+            || message.contains("unknown model")
+            || message.contains("unsupported model")
+            || message.contains("not found for api version")
+            || message.contains("model_not_found")
+            || message.contains("no such model")
+            || message.contains("invalid model")
+            || message.contains("model is not available")
+            || MODEL_PATH_MISSING.is_match(&message);
+
+        if has_model_not_found_cue {
             return UpstreamClassification::ModelNotFound;
         }
 
@@ -89,13 +106,6 @@ impl UpstreamClassification {
         // 4. 判定上游图像解码/处理失败 (400 Unable to process input image)
         if Self::is_image_processing_error_str(status, body) {
             return UpstreamClassification::ImageProcessingError;
-        }
-
-        // 5. 判定真正的限流 (仅限 429 和 529)
-        if status == 429 || status == 529 {
-            let delay = crate::proxy::upstream::retry::parse_retry_delay(body, retry_after_header)
-                .map(|ms| ms.saturating_add(999) / 1000);
-            return UpstreamClassification::RateLimited { retry_after: delay };
         }
 
         // 5. 瞬时故障 (500 / 503 等，绝非账号限流)
@@ -461,6 +471,41 @@ mod tests {
         assert_eq!(no_available, UpstreamClassification::InternalGatewayMessage);
         assert!(!no_available.should_lock_account());
         assert!(!no_available.abandons_sticky_account());
+    }
+
+    #[test]
+    fn generic_404_is_not_model_not_found_but_abandons_sticky() {
+        let generic = UpstreamClassification::classify(
+            404,
+            r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#,
+            None,
+        );
+        assert_eq!(generic, UpstreamClassification::OtherClientError(404));
+        assert!(generic.abandons_sticky_account());
+        assert!(!generic.is_model_not_found());
+        let explicit = UpstreamClassification::classify(404, "model not found", None);
+        assert_eq!(explicit, UpstreamClassification::ModelNotFound);
+    }
+
+    #[test]
+    fn model_context_must_not_override_429_or_unrelated_404() {
+        let project = UpstreamClassification::classify(
+            404, "project not found; route /models/x", None,
+        );
+        assert_eq!(project, UpstreamClassification::OtherClientError(404));
+        assert!(project.abandons_sticky_account());
+        assert!(matches!(
+            UpstreamClassification::classify(
+                429, "publisher model /models/x: Resource has been exhausted", None,
+            ),
+            UpstreamClassification::RateLimited { .. }
+        ));
+        assert_eq!(
+            UpstreamClassification::classify(
+                404, "Publisher Model 'publishers/google/models/x' was not found", None,
+            ),
+            UpstreamClassification::ModelNotFound
+        );
     }
 
     #[test]

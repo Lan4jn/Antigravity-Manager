@@ -250,10 +250,10 @@ pub fn current_egress_user_agent() -> String {
 /// Sanitizes a custom User-Agent string for upstream egress requests.
 ///
 /// Rules:
-/// 1. If empty or whitespace-only, falls back to default `USER_AGENT`.
+/// 1. If empty or whitespace-only, falls back to current egress User-Agent.
 /// 2. Google Cloud Code requires the client identity to contain "antigravity" (case-insensitive).
 ///    Arbitrary User-Agents (e.g. "CustomApp/1.0.0") are rejected upstream with HTTP 403 Forbidden.
-///    If the string lacks "antigravity", falls back to `USER_AGENT`.
+///    If the string lacks "antigravity", falls back to current egress User-Agent.
 /// 3. Google upstream enforces a version gate: versions < 3.0.0 (such as legacy 1.15.8)
 ///    return HTTP 404 for segmented models (gemini-3.8-flash-low/medium/high).
 ///    If the custom UA specifies a version < `KNOWN_STABLE_VERSION` ("4.3.0"),
@@ -262,7 +262,7 @@ pub fn current_egress_user_agent() -> String {
 pub fn sanitize_egress_user_agent(custom_ua: &str) -> String {
     let trimmed = custom_ua.trim();
     if trimmed.is_empty() {
-        return USER_AGENT.clone();
+        return current_egress_user_agent();
     }
 
     if trimmed.starts_with("antigravity/hub/") {
@@ -274,7 +274,7 @@ pub fn sanitize_egress_user_agent(custom_ua: &str) -> String {
             custom_ua = %trimmed,
             "Custom User-Agent lacks 'antigravity' client identity (upstream will reject with 403); falling back to default User-Agent"
         );
-        return USER_AGENT.clone();
+        return current_egress_user_agent();
     }
 
     if let Some(caps) = ANTIGRAVITY_VERSION_REGEX.captures(trimmed) {

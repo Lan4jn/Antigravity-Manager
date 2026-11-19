@@ -23,7 +23,7 @@ export interface ProxyConfig {
     upstream_proxy: UpstreamProxyConfig;
     scheduling?: StickySessionConfig;
     experimental?: ExperimentalConfig;
-    user_agent_override?: string;
+    user_agent_override?: string | null;
     saved_user_agent?: string;
     hub_version?: string;
     hub_cl?: string;

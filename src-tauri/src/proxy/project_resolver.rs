@@ -42,14 +42,12 @@ async fn fetch_project_id_with_client_internal(
     let mut last_error = String::new();
 
     for (idx, url) in ordered_endpoints.iter().enumerate() {
+        let current_ua = crate::constants::current_egress_user_agent();
         let response = client
             .post(*url)
             .timeout(std::time::Duration::from_secs(12))
             .bearer_auth(access_token)
-            .header(
-                "User-Agent",
-                crate::constants::current_egress_user_agent().as_str(),
-            )
+            .header("User-Agent", &current_ua)
             .header("Content-Type", "application/json")
             .json(&request_body)
             .send()

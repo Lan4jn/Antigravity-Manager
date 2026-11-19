@@ -372,13 +372,43 @@ impl Drop for InFlightGuard {
     }
 }
 
+const SESSION_ACCOUNT_TTL: std::time::Duration = std::time::Duration::from_secs(2 * 3600);
+const SESSION_CLEANUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Clone)]
+struct SessionBinding {
+    account_id: String,
+    last_accessed: std::time::Instant,
+}
+
+impl SessionBinding {
+    fn new(account_id: String) -> Self {
+        Self { account_id, last_accessed: std::time::Instant::now() }
+    }
+    fn as_str(&self) -> &str { self.account_id.as_str() }
+}
+
+fn touch_session_binding(bindings: &DashMap<String, SessionBinding>, sid: &str) -> Option<String> {
+    bindings.get_mut(sid).map(|mut binding| {
+        binding.last_accessed = std::time::Instant::now();
+        binding.account_id.clone()
+    })
+}
+
+fn cleanup_session_bindings(bindings: &DashMap<String, SessionBinding>, now: std::time::Instant) {
+    bindings.retain(|_, binding| {
+        now.checked_duration_since(binding.last_accessed)
+            .map_or(true, |age| age <= SESSION_ACCOUNT_TTL)
+    });
+}
+
 pub struct TokenManager {
     tokens: Arc<DashMap<String, ProxyToken>>, // account_id -> ProxyToken
     last_used_account: Arc<tokio::sync::Mutex<Option<(String, std::time::Instant)>>>,
     data_dir: PathBuf,
     rate_limit_tracker: Arc<RateLimitTracker>, // 新增: 限流跟踪器
     sticky_config: Arc<tokio::sync::RwLock<StickySessionConfig>>, // 新增：调度配置
-    session_accounts: Arc<DashMap<String, String>>, // 新增：会话与账号映射 (SessionID -> AccountID)
+    session_accounts: Arc<DashMap<String, SessionBinding>>, // 新增：会话与账号映射 (SessionID -> AccountID)
     preferred_account_id: Arc<tokio::sync::RwLock<Option<String>>>, // [FIX #820] 优先使用的账号ID（固定账号模式）
     circuit_breaker_config: Arc<tokio::sync::RwLock<crate::models::CircuitBreakerConfig>>, // [NEW] 熔断配置缓存
 
@@ -520,15 +550,20 @@ impl TokenManager {
     /// 启动限流记录自动清理后台任务（每15秒检查并清除过期记录）
     pub async fn start_rate_limit_cleanup(&self) {
         let tracker = self.rate_limit_tracker.clone();
+        let session_accounts = self.session_accounts.clone();
         let cancel = self.cancel_token.child_token();
 
         let handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+            let mut session_interval = tokio::time::interval(SESSION_CLEANUP_INTERVAL);
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => {
                         tracing::info!("Auto-cleanup task received cancel signal");
                         break;
+                    }
+                    _ = session_interval.tick() => {
+                        cleanup_session_bindings(&session_accounts, std::time::Instant::now());
                     }
                     _ = interval.tick() => {
                         let cleaned = tracker.cleanup_expired();
@@ -1378,7 +1413,7 @@ impl TokenManager {
         self.in_flight_requests.remove(account_id);
         self.clear_unsupported_models_for_account(account_id);
         self.qos_guardian.release_from_jail(account_id);
-        self.session_accounts.retain(|_, v| v != account_id);
+        self.session_accounts.retain(|_, v| v.account_id != account_id);
         if let Ok(mut preferred) = self.preferred_account_id.try_write() {
             if preferred.as_deref() == Some(account_id) {
                 *preferred = None;
@@ -4738,7 +4773,8 @@ impl TokenManager {
                 let sid = session_id.unwrap();
 
                 // 1. 检查会话是否已绑定账号
-                if let Some(bound_id) = self.session_accounts.get(sid).map(|v| v.clone()) {
+                let bound_id = touch_session_binding(&self.session_accounts, sid);
+                if let Some(bound_id) = bound_id {
                     // 【修复】先通过 account_id 找到对应的账号，获取其 email
                     // 2. 转换 email -> account_id 检查绑定的账号是否限流
                     if let Some(bound_token) =
@@ -5076,10 +5112,11 @@ impl TokenManager {
                 if let Some(sid) = session_id {
                     if scheduling.mode != SchedulingMode::PerformanceFirst && !rotate {
                         let bound = {
-                            self.session_accounts
+                            let mut binding = self.session_accounts
                                 .entry(sid.to_string())
-                                .or_insert_with(|| selected.account_id.clone())
-                                .clone()
+                                .or_insert_with(|| SessionBinding::new(selected.account_id.clone()));
+                            binding.last_accessed = std::time::Instant::now();
+                            binding.account_id.clone()
                         };
                         if bound != selected.account_id {
                             if let Some(winner) =
@@ -5733,7 +5770,7 @@ impl TokenManager {
             .map(|c| c.mode == crate::proxy::sticky_config::SchedulingMode::CacheFirst)
             .unwrap_or(false);
         if !is_cache_first {
-            self.session_accounts.retain(|_, v| *v != resolved_id);
+            self.session_accounts.retain(|_, v| v.account_id != resolved_id);
         }
         tracing::warn!(
             account_id = %resolved_id,
@@ -7263,17 +7300,9 @@ impl TokenManager {
 
     /// 比较并删除：只有映射里仍然是这个账号才清掉当前会话。
     pub fn abandon_session(&self, session_id: &str, account_id: &str) -> bool {
-        let still_bound = self
-            .session_accounts
-            .get(session_id)
-            .map(|bound| bound.as_str() == account_id)
-            .unwrap_or(false);
-        if still_bound {
-            self.session_accounts.remove(session_id);
-            true
-        } else {
-            false
-        }
+        self.session_accounts
+            .remove_if(session_id, |_, bound| bound.as_str() == account_id)
+            .is_some()
     }
 
     /// 上游成功后写下真正用过的账号。轮换成功的新账号也从这里进入粘性表。
@@ -7286,7 +7315,7 @@ impl TokenManager {
         }
         self.session_accounts
             .entry(session_id.to_string())
-            .or_insert_with(|| account_id.to_string());
+            .or_insert_with(|| SessionBinding::new(account_id.to_string()));
     }
 
     /// 解绑当前会话。不清全局 last_used，避免一个租户的失败打散别人的 60 秒窗口。
@@ -8501,7 +8530,7 @@ impl TokenManager {
         .await?;
 
         // Clear sticky session if blocked
-        self.session_accounts.retain(|_, v| *v != account_id);
+        self.session_accounts.retain(|_, v| v.account_id != account_id);
 
         tracing::info!(
             "🚫 Account {} validation blocked until {} (reason: {})",
@@ -8556,7 +8585,7 @@ impl TokenManager {
         )?;
 
         // Clear sticky session if forbidden
-        self.session_accounts.retain(|_, v| *v != account_id);
+        self.session_accounts.retain(|_, v| v.account_id != account_id);
 
         match outcome {
             crate::modules::account::ForbiddenApplyResult::AccountLocked => {
@@ -9208,7 +9237,7 @@ mod tests {
         // Prime extra caches to ensure remove_account() is really called.
         manager
             .session_accounts
-            .insert("sid1".to_string(), account_id.to_string());
+            .insert("sid1".to_string(), SessionBinding::new(account_id.to_string()));
         {
             let mut preferred = manager.preferred_account_id.write().await;
             *preferred = Some(account_id.to_string());
@@ -9709,7 +9738,7 @@ mod tests {
             .unwrap();
         assert_eq!(account_id, "acc1");
         assert_eq!(
-            manager.session_accounts.get("sid1").map(|v| v.clone()),
+            manager.session_accounts.get("sid1").map(|v| v.account_id.clone()),
             Some("acc1".to_string())
         );
 
@@ -9726,7 +9755,7 @@ mod tests {
         assert_eq!(email, "b@test.com");
         assert!(manager.tokens.get("acc1").is_none());
         assert_ne!(
-            manager.session_accounts.get("sid1").map(|v| v.clone()),
+            manager.session_accounts.get("sid1").map(|v| v.account_id.clone()),
             Some("acc1".to_string())
         );
 
@@ -11160,6 +11189,59 @@ mod tests {
     }
 
     #[test]
+    fn session_binding_ttl_and_access_refresh() {
+        let bindings = DashMap::new();
+        let now = std::time::Instant::now();
+        let old = now.checked_sub(SESSION_ACCOUNT_TTL + std::time::Duration::from_secs(1)).unwrap();
+        bindings.insert("expired".to_string(), SessionBinding { account_id: "a".into(), last_accessed: old });
+        bindings.insert("touched".to_string(), SessionBinding { account_id: "b".into(), last_accessed: old });
+        assert_eq!(touch_session_binding(&bindings, "touched").as_deref(), Some("b"));
+        cleanup_session_bindings(&bindings, std::time::Instant::now());
+        assert!(bindings.get("expired").is_none());
+        assert_eq!(bindings.get("touched").unwrap().as_str(), "b");
+    }
+
+    #[test]
+    fn concurrent_commit_and_abandon_preserve_new_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = std::sync::Arc::new(TokenManager::new(temp.path().to_path_buf()));
+        manager.commit_session("sid", "old");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let first = manager.clone();
+        let first_barrier = barrier.clone();
+        let commit = std::thread::spawn(move || {
+            first_barrier.wait();
+            first.commit_session("sid", "new");
+        });
+        let second = manager.clone();
+        let second_barrier = barrier.clone();
+        let abandon = std::thread::spawn(move || {
+            second_barrier.wait();
+            second.abandon_session("sid", "old");
+        });
+        barrier.wait();
+        commit.join().unwrap();
+        abandon.join().unwrap();
+        // commit 若先观察到旧绑定，按非覆盖规则不写入；随后 abandon 可使其为空。
+        // abandon 若先完成，commit 写入 new；旧账号解绑不得误删该新绑定。
+        let final_binding = manager.session_accounts.get("sid").map(|v| v.account_id.clone());
+        assert!(final_binding.is_none() || final_binding.as_deref() == Some("new"));
+        manager.commit_session("sid", "new");
+        assert_eq!(manager.session_accounts.get("sid").unwrap().as_str(), "new");
+    }
+
+    #[test]
+    fn session_abandon_does_not_remove_a_new_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = TokenManager::new(temp.path().to_path_buf());
+        manager.commit_session("sid", "new");
+        assert!(!manager.abandon_session("sid", "old"));
+        assert_eq!(manager.session_accounts.get("sid").unwrap().as_str(), "new");
+        assert!(manager.abandon_session("sid", "new"));
+        assert!(manager.session_accounts.get("sid").is_none());
+    }
+
+    #[test]
     fn test_sticky_session_failover_abandon_and_commit() {
         let temp_dir = tempfile::tempdir().unwrap();
         let manager = TokenManager::new(temp_dir.path().to_path_buf());
@@ -11731,7 +11813,7 @@ mod tests {
             manager
                 .session_accounts
                 .get(session_id)
-                .map(|v| v.clone())
+                .map(|v| v.account_id.clone())
                 .as_deref(),
             Some(acc1_id),
             "CacheFirst 模式下进入 QoS 小黑屋时绝不能解除会话绑定"
@@ -11930,7 +12012,7 @@ mod tests {
             manager
                 .session_accounts
                 .get(session_id)
-                .map(|v| v.clone())
+                .map(|v| v.account_id.clone())
                 .as_deref()
                 != Some(acc1_id),
             "原账号绑定应已被解除"
@@ -14630,7 +14712,7 @@ mod tests {
         }
         manager
             .session_accounts
-            .insert("sess-1".to_string(), "acc-toggle".to_string());
+            .insert("sess-1".to_string(), SessionBinding::new("acc-toggle".to_string()));
         manager.mark_model_unsupported("acc-toggle", "gemini-4-hydrogen-high", Some(900));
         manager
             .invalid_grant_failures

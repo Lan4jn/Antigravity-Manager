@@ -997,7 +997,9 @@ impl UpstreamClient {
         // 最大等待时间 = 请求体大小 ÷ 上传带宽 × (1 + 额外等待系数)
         let transfer_secs = (body_len as f64) / (effective_bps as f64);
         let wait_secs = transfer_secs * (1.0 + cfg.extra_wait_ratio.max(0.0));
-        let min_floor = if body_len >= crate::proxy::pipeline::budget::REPLAY_GUARD_BODY_BYTES {
+        // 上传阶段保底门槛与跨账号重放门槛分开。
+        const UPLOAD_FLOOR_BODY_BYTES: usize = 256 * 1024;
+        let min_floor = if body_len >= UPLOAD_FLOOR_BODY_BYTES {
             15
         } else {
             5
@@ -1591,17 +1593,14 @@ impl UpstreamClient {
             );
         }
 
-        // [DEBUG] Log headers for verification
-        tracing::debug!(?headers, "Final Upstream Request Headers");
-
+        let pairs: Vec<(&str, &str)> = headers
+            .iter()
+            .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s)))
+            .collect();
+        let redacted_headers = crate::proxy::payload_audit::header_pairs_to_redacted_json(pairs);
+        tracing::debug!(headers = %redacted_headers, "Final Upstream Request Headers");
         let _ = crate::proxy::monitor::CURRENT_UPSTREAM_CAPTURE.try_with(|holder| {
-            let pairs: Vec<(&str, &str)> = headers
-                .iter()
-                .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s)))
-                .collect();
-            holder.set_headers_json(crate::proxy::payload_audit::header_pairs_to_redacted_json(
-                pairs,
-            ));
+            holder.set_headers_json(redacted_headers);
         });
 
         let mut has_triggered_downgrade = false;

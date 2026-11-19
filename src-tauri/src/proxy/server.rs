@@ -108,6 +108,42 @@ pub struct AppState {
     pub proxy_pool_manager: Arc<crate::proxy::proxy_pool::ProxyPoolManager>, // [FIX Web Mode]
     pub only_raw_quota_models: Arc<tokio::sync::RwLock<bool>>, // [NEW] 是否只暴露真实配额模型
     pub image_scheduler: Arc<ImageScheduler>,
+    #[cfg(test)]
+    _test_data_dir: Option<Arc<tempfile::TempDir>>,
+}
+
+#[cfg(test)]
+impl AppState {
+    pub fn create_test_state(monitor: Arc<crate::proxy::monitor::ProxyMonitor>) -> Self {
+        let temp_dir = Arc::new(tempfile::tempdir().expect("create isolated test data directory"));
+        let token_manager = Arc::new(TokenManager::new(temp_dir.path().to_path_buf()));
+        let proxy_pool_state = Arc::new(RwLock::new(crate::proxy::config::ProxyPoolConfig::default()));
+        let proxy_pool_manager = Arc::new(crate::proxy::proxy_pool::ProxyPoolManager::new(proxy_pool_state.clone()));
+        let integration = crate::modules::integration::SystemManager::Headless;
+        Self {
+            token_manager,
+            custom_mapping: Arc::new(RwLock::new(HashMap::new())),
+            request_timeout: 30,
+            thought_signature_map: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            upstream_proxy: Arc::new(RwLock::new(crate::proxy::config::UpstreamProxyConfig::default())),
+            upstream: Arc::new(crate::proxy::upstream::client::UpstreamClient::new(None, Some(proxy_pool_manager.clone()))),
+            monitor,
+            experimental: Arc::new(RwLock::new(crate::proxy::config::ExperimentalConfig::default())),
+            debug_logging: Arc::new(RwLock::new(crate::proxy::config::DebugLoggingConfig::default())),
+            switching: Arc::new(RwLock::new(false)),
+            account_service: Arc::new(crate::modules::account_service::AccountService::new(integration.clone())),
+            integration,
+            security: Arc::new(RwLock::new(crate::proxy::ProxySecurityConfig::from_proxy_config(&crate::proxy::config::ProxyConfig::default()))),
+            cloudflared_state: Arc::new(crate::commands::cloudflared::CloudflaredState::new()),
+            is_running: Arc::new(RwLock::new(true)),
+            port: 0,
+            proxy_pool_state,
+            proxy_pool_manager,
+            only_raw_quota_models: Arc::new(RwLock::new(false)),
+            image_scheduler: build_image_scheduler(vec![], 1),
+            _test_data_dir: Some(temp_dir),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -484,12 +520,7 @@ impl AxumServer {
 
     /// 更新代理池配置
     pub async fn update_proxy_pool(&self, new_config: crate::proxy::config::ProxyPoolConfig) {
-        {
-            let mut pool = self.proxy_pool_state.write().await;
-            *pool = new_config;
-        }
-        // [HOT-RELOAD] Re-sync in-memory account↔proxy bindings from the new config
-        self.proxy_pool_manager.sync_bindings_from_config().await;
+        self.proxy_pool_manager.update_config(new_config).await;
         // [HOT-RELOAD] Drop cached per-proxy HTTP clients so they rebuild with new URLs/credentials
         self.upstream.clear_client_cache();
         tracing::info!("Proxy pool config hot-reloaded");
@@ -527,8 +558,14 @@ impl AxumServer {
 
     pub async fn set_running(&self, running: bool) {
         let mut r = self.is_running.write().await;
+        let was_running = *r;
         *r = running;
         tracing::info!("反代服务运行状态更新为: {}", running);
+        if running && !was_running {
+            self.proxy_pool_manager.clone().start_health_check_loop().await;
+        } else if !running && was_running {
+            self.proxy_pool_manager.stop_health_check_loop().await;
+        }
     }
 
     /// 启动 Axum 服务器
@@ -553,12 +590,12 @@ impl AxumServer {
     ) -> Result<(Self, tokio::task::JoinHandle<()>), String> {
         let custom_mapping_state = Arc::new(tokio::sync::RwLock::new(custom_mapping));
         let proxy_state = Arc::new(tokio::sync::RwLock::new(upstream_proxy.clone()));
-        let proxy_pool_state = Arc::new(tokio::sync::RwLock::new(proxy_pool_config));
-        let proxy_pool_manager =
-            crate::proxy::proxy_pool::init_global_proxy_pool(proxy_pool_state.clone());
+        let input_config = Arc::new(tokio::sync::RwLock::new(proxy_pool_config));
+        let proxy_pool_manager = crate::proxy::proxy_pool::init_global_proxy_pool(input_config).await;
+        let proxy_pool_state = proxy_pool_manager.get_config_arc();
 
         // Start health check loop
-        proxy_pool_manager.clone().start_health_check_loop();
+        proxy_pool_manager.clone().start_health_check_loop().await;
 
         // 启动 TokenManager 后台维护（主动预刷新与限流自动清理）
         token_manager.start_auto_cleanup().await;
@@ -596,10 +633,8 @@ impl AxumServer {
                     Some(upstream_proxy.clone()),
                     Some(proxy_pool_manager.clone()),
                 ));
-                // 初始化 User-Agent 覆盖
-                if user_agent_override.is_some() {
-                    u.set_user_agent_override(user_agent_override).await;
-                }
+                // 包括 None：显式恢复动态默认 UA。
+                u.set_user_agent_override(user_agent_override).await;
                 u
             },
             monitor: monitor.clone(),
@@ -618,6 +653,8 @@ impl AxumServer {
             proxy_pool_manager: proxy_pool_manager.clone(),
             only_raw_quota_models: only_raw_quota_models_state.clone(),
             image_scheduler,
+            #[cfg(test)]
+            _test_data_dir: None,
         };
 
         // 构建路由 - 使用新架构的 handlers！

@@ -86,6 +86,7 @@ aes-gcm = "0.10.3"
 plist = "1.7"
 rquest = { version = "5.1.0", features = ["json", "stream", "socks", "cookies"] }
 rquest-util = "2.2.1"
+tempfile = "3.10"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 
 [target.'cfg(all(target_os = "linux", not(target_os = "android")))'.dependencies]
@@ -102,5 +103,4 @@ default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 
 [dev-dependencies]
-tempfile = "3.10"
 tokio = { version = "1", features = ["test-util"] }

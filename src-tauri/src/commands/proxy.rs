@@ -185,7 +185,7 @@ pub async fn internal_start_proxy_service(
                 } else {
                     None
                 };
-            let monitor = Arc::new(ProxyMonitor::new(1000, app_handle));
+            let monitor = Arc::new(ProxyMonitor::new(100, app_handle));
             crate::proxy::monitor::register_global_monitor(&monitor);
             *monitor_lock = Some(monitor);
         }
@@ -311,7 +311,7 @@ pub async fn ensure_admin_server(
                 } else {
                     None
                 };
-            let monitor = Arc::new(ProxyMonitor::new(1000, app_handle));
+            let monitor = Arc::new(ProxyMonitor::new(100, app_handle));
             crate::proxy::monitor::register_global_monitor(&monitor);
             *monitor_lock = Some(monitor);
         }
