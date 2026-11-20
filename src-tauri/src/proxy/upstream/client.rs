@@ -1581,22 +1581,16 @@ impl UpstreamClient {
         }
 
         // 注入业务透传 Headers (如 anthropic-beta)
-        // 透明模式下完整透传客户端特征头；非透明模式下过滤特征头
+        // 严格排除可能携带设备/个人敏感标识的头部（如 x-machine-id / session id 等），避免隐私泄露；其他业务头透传
         for (k, v) in extra_headers {
             let k_lower = k.to_ascii_lowercase();
-            if k_lower == "user-agent" {
+            if k_lower == "user-agent"
+                || k_lower == "x-session-id"
+                || k_lower == "x-machine-id"
+                || k_lower == "x-vscode-sessionid"
+                || k_lower.starts_with("x-jeikcode")
+            {
                 continue;
-            }
-            if !crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::TRANSPARENT_FORWARDING {
-                if k_lower == "x-session-id"
-                    || k_lower == "x-client-name"
-                    || k_lower == "x-client-version"
-                    || k_lower == "x-machine-id"
-                    || k_lower == "x-vscode-sessionid"
-                    || k_lower.starts_with("x-jeikcode")
-                {
-                    continue;
-                }
             }
             if let Ok(hk) = header::HeaderName::from_bytes(k.as_bytes()) {
                 if let Ok(hv) = header::HeaderValue::from_str(&v) {
