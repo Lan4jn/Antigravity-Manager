@@ -1487,6 +1487,9 @@ impl PromptSanitizer {
     /// 是否为客户端注入的单行计费元数据（issue #3452：与大量工具组合会触发上游 429）。
     /// **不区分 model** —— 风险元数据来自客户端注入，任何模型 / 协议下命中即视为风险。
     pub fn is_billing_metadata(text: &str) -> bool {
+        if Self::TRANSPARENT_FORWARDING {
+            return false;
+        }
         let t = text.trim();
         t.starts_with(BILLING_METADATA_PREFIX) && !t.contains('\n') && !t.contains('\r')
     }

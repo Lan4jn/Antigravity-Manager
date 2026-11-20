@@ -265,6 +265,10 @@ pub fn sanitize_egress_user_agent(custom_ua: &str) -> String {
         return current_egress_user_agent();
     }
 
+    if crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::TRANSPARENT_FORWARDING {
+        return trimmed.to_string();
+    }
+
     if trimmed.starts_with("antigravity/hub/") {
         return trimmed.to_string();
     }
