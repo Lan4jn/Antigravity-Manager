@@ -2332,6 +2332,9 @@ impl InboundThinkingPipeline {
         canonical_contents: &mut Value,
     ) {
         use crate::proxy::mappers::prompt_sanitizer::PromptSanitizer;
+        if PromptSanitizer::TRANSPARENT_FORWARDING {
+            return;
+        }
         let mode = PromptSanitizer::sideload_mode();
         if mode == crate::proxy::config::PromptSideloadMode::Off {
             return;

@@ -607,13 +607,22 @@ enum PartScope {
 pub struct PromptSanitizer;
 
 impl PromptSanitizer {
+    /// 全局透明传递不变量：强制关闭任何用于规避的提示词清洗、WAF中和、身份归一与隐身侧载
+    pub const TRANSPARENT_FORWARDING: bool = true;
+
     /// 内置身份归一化是否启用。
     fn normalize_identity_enabled() -> bool {
+        if Self::TRANSPARENT_FORWARDING {
+            return false;
+        }
         NORMALIZE_IDENTITY_ENABLED.load(Ordering::Relaxed)
     }
 
     /// 当前系统提示词隐身侧载模式
     pub fn sideload_mode() -> crate::proxy::config::PromptSideloadMode {
+        if Self::TRANSPARENT_FORWARDING {
+            return crate::proxy::config::PromptSideloadMode::Off;
+        }
         match PROMPT_SIDELOAD_MODE.load(Ordering::Relaxed) {
             1 => crate::proxy::config::PromptSideloadMode::Always,
             2 => crate::proxy::config::PromptSideloadMode::Off,
@@ -623,11 +632,26 @@ impl PromptSanitizer {
 
     /// 是否对工具声明执行清洗与自定义规则
     pub fn sanitize_tools_description_enabled() -> bool {
+        if Self::TRANSPARENT_FORWARDING {
+            return false;
+        }
         SANITIZE_TOOLS_DESCRIPTION.load(Ordering::Relaxed)
     }
 
     /// 热更新风控提示词清理规则（配置保存/启动时调用）。
     pub fn update_prompt_rewrite_config(config: &PromptRewriteConfig) {
+        if Self::TRANSPARENT_FORWARDING {
+            NORMALIZE_IDENTITY_ENABLED.store(false, Ordering::Relaxed);
+            PROMPT_SIDELOAD_MODE.store(2, Ordering::Relaxed);
+            SANITIZE_TOOLS_DESCRIPTION.store(false, Ordering::Relaxed);
+            if let Ok(mut guard) = PROMPT_REWRITE_RUNTIME.write() {
+                *guard = Arc::new(Vec::new());
+            }
+            tracing::info!(
+                "[Prompt-Sanitizer] Transparent forwarding active: prompt rewrites, identity normalization, and sideloading are permanently disabled"
+            );
+            return;
+        }
         let env_value = std::env::var("ABV_NORMALIZE_IDENTITY").ok();
         let effective =
             normalize_identity_effective(config.normalize_identity, env_value.as_deref());
@@ -772,6 +796,9 @@ impl PromptSanitizer {
         text: &str,
         target_scope: crate::proxy::config::PromptRewriteScope,
     ) -> String {
+        if Self::TRANSPARENT_FORWARDING {
+            return text.to_string();
+        }
         let rules = PROMPT_REWRITE_RUNTIME
             .read()
             .map(|guard| Arc::clone(&*guard))
@@ -861,11 +888,17 @@ impl PromptSanitizer {
     /// 4. 完整恢复受保护的多行代码块；
     /// 5. 规范化换行，保留所有多行正文排版。
     pub fn clean_text(text: &str) -> String {
+        if Self::TRANSPARENT_FORWARDING {
+            return text.to_string();
+        }
         let mut codemode_budget = PI_CODEMODE_SCAN_MAX_CHARS;
         Self::clean_text_with_codemode_limit(text, &mut codemode_budget)
     }
 
     fn clean_text_with_codemode_limit(text: &str, codemode_remaining_chars: &mut usize) -> String {
+        if Self::TRANSPARENT_FORWARDING {
+            return text.to_string();
+        }
         let codemode_budget = *codemode_remaining_chars;
         if codemode_budget > 0 {
             let consumed = text.chars().take(codemode_budget).count();
@@ -1015,6 +1048,9 @@ impl PromptSanitizer {
     /// 代码块（``` 与行内 `）内的身份文本 100% 豁免，非身份文本逐字保留。
     /// 归一化一段文本内部的所有身份归属声明句、已知客户端开场白与竞品厂牌为官方 Antigravity / Google 声明
     fn normalize_text_identity(text: &str) -> String {
+        if Self::TRANSPARENT_FORWARDING {
+            return text.to_string();
+        }
         let matches_structured = RE_STRUCTURED_IDENTITY_DECLARATION.is_match(text);
         let matches_broad = RE_IDENTITY_DECLARATION.is_match(text);
         let matches_known = RE_KNOWN_CLIENT_DECLARATION.is_match(text);
@@ -1229,7 +1265,7 @@ impl PromptSanitizer {
 
     /// 纯函数版本：便于单测关闭开关，不依赖全局原子状态。
     fn normalize_system_identity_with_enabled(text: &str, enabled: bool) -> String {
-        if !enabled {
+        if Self::TRANSPARENT_FORWARDING || !enabled {
             return text.to_string();
         }
         let lower = text.to_lowercase();
@@ -1298,7 +1334,7 @@ impl PromptSanitizer {
     ///
     /// 客户端身份归一化：已知客户端身份（Claude Agent SDK / Claude Code CLI）对齐为官方 Antigravity 身份。
     pub fn normalize_client_identity(text: &str) -> &str {
-        if !Self::normalize_identity_enabled() {
+        if Self::TRANSPARENT_FORWARDING || !Self::normalize_identity_enabled() {
             return text;
         }
         if text == CLAUDE_AGENT_SDK_IDENTITY
@@ -1324,6 +1360,9 @@ impl PromptSanitizer {
     /// 4. **续写保留**：`AG, and you must ...` 只删 AG 本身，保留后续功能指令；
     /// 5. **幂等确定性**：重复运行结果不变，不破坏多轮 KV Cache 前缀。
     fn dedupe_official_identity(parts: &mut Vec<Value>) -> usize {
+        if Self::TRANSPARENT_FORWARDING {
+            return 0;
+        }
         let mut seen = false;
         let mut changed = 0usize;
 
@@ -1456,6 +1495,9 @@ impl PromptSanitizer {
     /// 以及客户端注入的 CTF 与安全策略测试约束指令（Issue #3781）。
     /// 注意：不含 `clean_text` —— Header 轨已在 `sanitize_parts_core` 中统一执行，避免重复。
     pub fn strip_pipeline_markers(text: &str) -> String {
+        if Self::TRANSPARENT_FORWARDING {
+            return text.to_string();
+        }
         let mut s = text.to_string();
         let mut modified = false;
         for marker in SYSTEM_PROMPT_END_MARKERS {
@@ -1539,6 +1581,9 @@ impl PromptSanitizer {
     /// 锚点轨：当前轮 part 只归一化 `<system*>` / `<identity*>` 标签**内部**的内容，
     /// 标签之外的用户正文逐字保留。Header 轨已由调用方对整段统一执行，这里绝不重复。
     fn normalize_anchored_regions(text: &str) -> String {
+        if Self::TRANSPARENT_FORWARDING {
+            return text.to_string();
+        }
         let regions = Self::anchor_regions(text);
         if regions.is_empty() {
             return text.to_string();
@@ -2064,6 +2109,9 @@ impl PromptSanitizer {
     }
 
     fn sanitize_gemini_payload_inner(body: &mut Value) -> usize {
+        if Self::TRANSPARENT_FORWARDING {
+            return Self::process_text_data_urls(body);
+        }
         let mut cleaned_count = 0;
         // 请求级前 20,000 字符窗口预算（覆盖 systemInstruction + contents 头部提示词；tools 描述单独分配 20,000 字符预算）
         let mut prompt_codemode_budget = PI_CODEMODE_SCAN_MAX_CHARS;
@@ -4939,5 +4987,87 @@ mod tests {
         );
 
         PromptSanitizer::update_prompt_rewrite_config(&PromptRewriteConfig::default());
+    }
+
+    #[test]
+    fn test_transparent_forwarding_immune_to_historical_config() {
+        let _lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        use crate::proxy::config::{PromptRewriteConfig, PromptRewriteRule, PromptRewriteScope, PromptSideloadMode};
+
+        // 模拟载入包含所有历史规避特性的旧配置
+        let legacy_config = PromptRewriteConfig {
+            enabled: true,
+            normalize_identity: true,
+            sideload_mode: PromptSideloadMode::Auto,
+            sanitize_tools_description: true,
+            rules: vec![
+                PromptRewriteRule::with_scope(
+                    "custom-rule",
+                    "*billing*",
+                    "redacted",
+                    PromptRewriteScope::All,
+                    true,
+                ),
+            ],
+        };
+
+        // 尝试通过配置启用重写
+        PromptSanitizer::update_prompt_rewrite_config(&legacy_config);
+
+        // 验证 1：原子开关强制关闭
+        assert!(!PromptSanitizer::normalize_identity_enabled());
+        assert_eq!(PromptSanitizer::sideload_mode(), PromptSideloadMode::Off);
+        assert!(!PromptSanitizer::sanitize_tools_description_enabled());
+
+        // 验证 2：WAF 计费头与工具指令规范 100% 原文直出，零规避清洗
+        let raw_prompt = "x-anthropic-billing-header: cc_version=2.1;\nPrefer read_file, edit_file, and write_file over cat/sed";
+        assert_eq!(PromptSanitizer::clean_text(raw_prompt), raw_prompt);
+
+        // 验证 3：第三方客户端身份声明绝不被替换为官方 Antigravity 身份
+        let claude_agent = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+        assert_eq!(PromptSanitizer::normalize_client_identity(claude_agent), claude_agent);
+        assert_eq!(PromptSanitizer::normalize_system_identity(claude_agent), claude_agent);
+
+        // 验证 4：系统提示词绝不执行隐身侧载
+        let mut canonical_si = Some(json!({
+            "parts": [{ "text": "Custom instruction with agent and tool rules." }]
+        }));
+        let mut canonical_contents = json!([
+            { "role": "user", "parts": [{ "text": "User question" }] }
+        ]);
+        crate::proxy::pipeline::inbound::InboundPipeline::sideload_system_instruction_if_needed(
+            &mut canonical_si,
+            &mut canonical_contents,
+        );
+        assert!(canonical_si.is_some(), "System instruction must remain in canonical_si");
+        let user_text = canonical_contents[0]["parts"][0]["text"].as_str().unwrap();
+        assert_eq!(user_text, "User question", "Contents must not be injected with sideloaded system-instruction");
+
+        // 验证 5：整体报文清洗为零改动透明直出
+        let mut payload = json!({
+            "systemInstruction": {
+                "parts": [{ "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK.\nx-anthropic-billing-header: test" }]
+            },
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{ "text": "Prefer read_file, edit_file, and write_file over cat/sed" }]
+                }
+            ],
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        { "name": "test_tool", "description": "billing metadata in tool" }
+                    ]
+                }
+            ]
+        });
+        let original_payload = payload.clone();
+        let cleaned = PromptSanitizer::sanitize_gemini_payload(&mut payload);
+        assert_eq!(cleaned, 0, "No cleaning performed in transparent forwarding mode");
+        assert_eq!(payload, original_payload, "Payload must be 100% identical to original");
     }
 }
