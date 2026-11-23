@@ -5041,7 +5041,7 @@ mod tests {
         let mut canonical_contents = json!([
             { "role": "user", "parts": [{ "text": "User question" }] }
         ]);
-        crate::proxy::pipeline::inbound::InboundPipeline::sideload_system_instruction_if_needed(
+        crate::proxy::pipeline::inbound::InboundThinkingPipeline::sideload_system_instruction_if_needed(
             &mut canonical_si,
             &mut canonical_contents,
         );
