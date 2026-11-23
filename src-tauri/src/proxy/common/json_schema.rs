@@ -2112,8 +2112,16 @@ mod tests {
         let target_props = &schema2["properties"]["target"]["properties"];
         assert!(target_props.get("type").is_some());
         assert_eq!(target_props["type"]["type"], "string");
-        assert_eq!(target_props["type"]["enum"], json!(["element", "coordinate"]));
+        // Both object branches are merged: every discriminator value and field survives.
+        assert_eq!(
+            target_props["type"]["enum"],
+            json!(["element", "coordinate"])
+        );
         assert!(target_props["type"].get("const").is_none());
+        for field in ["state_id", "index", "x", "y"] {
+            assert!(target_props.get(field).is_some(), "missing {field}");
+        }
+        assert_eq!(schema2["properties"]["target"]["required"], json!(["type"]));
 
         for field in ["state_id", "index", "x", "y"] {
             assert!(target_props.get(field).is_some(), "missing field: {field}");
