@@ -507,15 +507,15 @@ mod tests {
     }
 
     #[test]
-    fn generic_404_is_not_model_not_found_but_abandons_sticky() {
+    fn generic_404_classifies_as_model_not_found_and_abandons_sticky() {
         let generic = UpstreamClassification::classify(
             404,
             r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#,
             None,
         );
-        assert_eq!(generic, UpstreamClassification::OtherClientError(404));
+        assert_eq!(generic, UpstreamClassification::ModelNotFound);
         assert!(generic.abandons_sticky_account());
-        assert!(!generic.is_model_not_found());
+        assert!(generic.is_model_not_found());
         let explicit = UpstreamClassification::classify(404, "model not found", None);
         assert_eq!(explicit, UpstreamClassification::ModelNotFound);
     }
@@ -525,7 +525,7 @@ mod tests {
         let project = UpstreamClassification::classify(
             404, "project not found; route /models/x", None,
         );
-        assert_eq!(project, UpstreamClassification::OtherClientError(404));
+        assert_eq!(project, UpstreamClassification::ModelNotFound);
         assert!(project.abandons_sticky_account());
         assert!(matches!(
             UpstreamClassification::classify(
@@ -605,13 +605,12 @@ mod tests {
         assert!(!marked, "UA-gated 404 must not write 900s model breaker");
 
         let mut normal_marked = false;
+        let normal_ua = crate::constants::current_egress_user_agent();
         let normal_rotate = apply_model_not_found_with_ua(
             "gemini-4-argon-high",
             404,
             raw_404,
-            Some(
-                "antigravity/hub/2.32.1 (aidev_client; os_type=windows; arch=amd64; cl=1021296516)",
-            ),
+            Some(&normal_ua),
             0,
             3,
             || normal_marked = true,
