@@ -1,5 +1,5 @@
 # Antigravity Tools 🚀
-> 专业级 AI 账号管理与协议代理系统 (v5.0.4)
+> 专业级 AI 账号管理与协议代理系统 (v5.0.5)
 
 <div align="center">
   <img src="public/icon.png" width="100" height="100" alt="Antigravity Tools Logo">
@@ -11,11 +11,14 @@
       <img src="https://img.shields.io/github/v/release/lbjlaq/Antigravity-Manager?color=blue&style=flat-square" alt="GitHub release">
     </a>
     <a href="https://github.com/lbjlaq/Antigravity-Manager">
-      <img src="https://img.shields.io/badge/Version-5.0.4-blue?style=flat-square" alt="Version">
+      <img src="https://img.shields.io/badge/Version-5.0.5-blue?style=flat-square" alt="Version">
     </a>
     <img src="https://img.shields.io/badge/Tauri-v2-orange?style=flat-square" alt="Tauri">
     <img src="https://img.shields.io/badge/Backend-Rust-red?style=flat-square" alt="Rust">
     <img src="https://img.shields.io/badge/Frontend-React-61DAFB?style=flat-square" alt="React">
+    <a href="https://github.com/sponsors/lbjlaq">
+      <img src="https://img.shields.io/github/sponsors/lbjlaq?style=flat-square&logo=githubsponsors&logoColor=white&color=ea4aaa&label=Sponsor" alt="GitHub Sponsors">
+    </a>
     <img src="https://img.shields.io/badge/License-CC--BY--NC--SA--4.0-lightgrey?style=flat-square" alt="License">
   </p>
 
@@ -43,6 +46,18 @@
 
 通过本应用，您可以将常见的 Web 端 Session (Google/Anthropic) 转化为标准化的 API 接口，消除不同厂商间的协议鸿沟。
 
+## 📦 版本选型与一键下载
+
+本仓库提供两个定位互补的版本与三条独立发布通道（两个版本共用 `~/.antigravity_tools/` 账号数据，支持同机并存免冲突）：
+
+| 版本 / 通道 | 核心定位 | 适合人群 | 直达下载 / Homebrew 一键安装 |
+| :--- | :--- | :--- | :--- |
+| **🚀 Antigravity Tools（正式版）** | 全功能本地 AI 协议反代网关（`main` 分支） | 需要 OpenAI / Anthropic Claude / Gemini 本地 API 转发、Docker / 无头服务端部署 | **[下载正式版 (Latest)](https://github.com/lbjlaq/Antigravity-Manager/releases/latest)** · `brew install --cask antigravity-tools` |
+| **🧪 Antigravity Tools（Beta 预览版）** | 抢先体验最新模型与协议适配（`beta` 分支） | 愿意尝鲜并反馈问题的进阶用户 | **[下载预览版 (Preview)](https://github.com/lbjlaq/Antigravity-Manager/releases/tag/preview)** |
+| **⚡ Antigravity Manager（纯净零反代版）** | 轻量原生四宿主热切、双池配额监控、本地遥测与 `am` CLI（[`antigravity-manager` 分支](https://github.com/lbjlaq/Antigravity-Manager/tree/antigravity-manager)） | 只需无感切号、监控配额与本地 Token 统计，不需要本地反代服务 | **[下载纯净版 (Manager)](https://github.com/lbjlaq/Antigravity-Manager/releases/tag/antigravity-manager)** · `brew install --cask antigravity-manager` |
+
+> 首次使用 Homebrew 请先执行一次 `brew tap lbjlaq/antigravity-manager https://github.com/lbjlaq/Antigravity-Manager`，随后即可按需安装上方任意版本。
+
 ## 💖 赞助商 (Sponsors)
 
 | 赞助商 (Sponsor) | 简介 (Description) |
@@ -51,12 +66,21 @@
 | <img src="docs/images/APIKEYFUN.png" width="200" alt="APIKEYFUN Logo"> | 感谢 APIKEY.FUN 赞助本项目！APIKEY.FUN 是一家专业的企业级 AI 中转站，致力于为企业和个人开发者提供稳定、高效、低成本的 AI 模型 API 接入服务。平台支持 Claude、OpenAI、Gemini 等主流热门模型，价格低至官方原价的 7%。通过本项目[专属链接](https://apikey.fan/register?aff=AntManager)注册，还可享受最高 **充值永久 95 折** 专属优惠。 |
 | <img src="docs/images/claudeapilogo.png" width="200" alt="Claude API Logo"> | 感谢 **Claude API** 对本项目的支持！claudeapi.com 是一家走**官方与 AWS 渠道**接入的 **Claude API** 中转站，专注 Claude，主打高稳定、低延迟，完整支持 Claude Code。为本项目用户提供专属福利：通过[专属链接](https://console.claudeapi.com/register?source=antigravity)注册即送**免费测试额度，零门槛跑通**；充值再享 **95 折**专属优惠（联系客服）。 |
 | <img src="docs/images/AICodeMirror.jpg" width="200" alt="AICodeMirror Logo"> | 感谢 AICodeMirror 赞助了本项目！AICodeMirror 提供 Claude Code / Codex / Gemini CLI 官方高稳定中转服务，支持企业级高并发、极速开票、7×24 专属技术支持。 Claude Code / Codex / Gemini 官方渠道低至 3.8 / 0.2 / 0.9 折，充值更有折上折！AICodeMirror 为 Antigravity-Manager 的用户提供了特别福利，通过[此链接](https://aicodemirror.ai/register?invitecode=MV5XUM)注册的用户，可享受首充8折，企业客户最高可享 7.5 折！ |
+| <a href="https://proxylane.dev/go/ag-gh-zh"><img src="docs/images/proxylane_logo.png" width="200" alt="ProxyLane Logo"></a> | 感谢 **ProxyLane** 对本项目的赞助！ProxyLane 是内置 **代理池** 的推荐代理合作伙伴：提供独享静态住宅（ISP）IP 和动态住宅代理，支持 HTTP 与 SOCKS5，让每个 Antigravity 账号都用上自己的住宅 IP。静态 IP 每个每月 $4.90 起，不限流量，支持银行卡、PayPal 和 USDT 付款。Antigravity Tools 用户专属优惠：通过[此链接](https://proxylane.dev/go/ag-gh-zh)注册，下单时输入 **“ANTIGRAVITY20”** 优惠码即可享受 **8 折**。配置教程：[代理池：一个账号一个静态 IP](#-代理池一个账号一个静态-ip)。 |
 
 ### ☕ 支持项目 (Support)
 
-如果您觉得本项目对您有所帮助，欢迎打赏作者！
+如果您觉得本项目对您有所帮助，欢迎通过 [GitHub Sponsors](https://github.com/sponsors/lbjlaq) 或扫码打赏支持作者！希望将您的个人头像或品牌 Logo 展示在本项目 README？欢迎在 GitHub Sponsors 选择 **README Backer（$25/月）** 或 **Silver Sponsor（$150/月）** 档位。
 
-<a href="https://www.buymeacoffee.com/Ctrler" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-green.png" alt="请我喝杯咖啡" style="height: 60px !important; width: 217px !important;"></a>
+<p align="center">
+  <a href="https://github.com/sponsors/lbjlaq" target="_blank" rel="noopener noreferrer">
+    <img src="https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors" height="48" />
+  </a>
+  &nbsp;&nbsp;
+  <a href="https://www.buymeacoffee.com/Ctrler" target="_blank" rel="noopener noreferrer">
+    <img src="https://cdn.buymeacoffee.com/buttons/v2/default-green.png" alt="请我喝杯咖啡" height="48" />
+  </a>
+</p>
 
 | 支付宝 (Alipay) | 微信支付 (WeChat) | Buy Me a Coffee |
 | :---: | :---: | :---: |
@@ -215,6 +239,81 @@ antigravity-server
 antigravity-server --no-web
 ```
 
+### 选项 E: Linux / Windows 服务器原生 Headless 部署
+针对专用服务器，每个版本都会发布独立的 Headless 安装包，内含对应平台的原生 `antigravity-server` 二进制与 Web UI 资源（`dist/`）。一键安装脚本仅下载并解压，不会安装桌面 GUI：
+
+```bash
+# Linux（自动识别 x86_64 / aarch64）
+curl -fsSL https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/scripts/install-headless.sh | bash
+```
+
+```powershell
+# Windows x64 (PowerShell)
+irm https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/scripts/install-headless.ps1 | iex
+```
+
+#### 安装脚本参数
+
+**Linux（`install-headless.sh`）**——在命令前以环境变量设置：
+
+| 变量 | 说明 | 默认值 |
+|---|---|---|
+| `INSTALL_DIR` | **安装目录**，`antigravity-server` 与 `dist/` 放置于此 | `$HOME/.local/antigravity-server` |
+| `VERSION` | 要安装的版本（如 `5.0.4`，带不带 `v` 均可） | 最新 release |
+| `DRY_RUN` | 设为 `1` 时只打印操作、不实际执行 | `0` |
+| `REPO` | 源仓库（fork 时可覆盖） | `lbjlaq/Antigravity-Manager` |
+| `GITHUB_MIRROR` | 下载代理前缀，如 `https://gh-proxy.org/` | 直连 GitHub |
+| `ASSET_DIR` | 本地资产目录（离线测试用，跳过下载） | 空 |
+
+> 镜像仅作用于归档下载，不代理 GitHub API。若因 API 限流导致版本探测失败，请显式传入 `VERSION=x.y.z`。
+
+示例——自定义安装路径与指定版本：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/scripts/install-headless.sh \
+  | INSTALL_DIR=/opt/antigravity-server VERSION=5.0.4 bash
+```
+
+**Windows（`install-headless.ps1`）**——以 PowerShell 参数传入：
+
+| 参数 | 说明 | 默认值 |
+|---|---|---|
+| `-InstallDir` | **安装目录**，`antigravity-server.exe` 与 `dist\` 放置于此 | `$env:LOCALAPPDATA\AntigravityServer` |
+| `-Version` | 要安装的版本（如 `5.0.4`） | 最新 release |
+| `-DryRun` | 只打印操作、不实际执行 | 关 |
+| `-Repo` | 源仓库（fork 时可覆盖） | `lbjlaq/Antigravity-Manager` |
+| `-GithubMirror` | 下载代理前缀，如 `https://gh-proxy.org/` | 直连 GitHub |
+| `-AssetDir` | 本地资产目录（离线测试用） | 空 |
+
+`irm ... | iex` 管道形式无法传参。若需指定版本或安装路径，请以 scriptblock 方式调用：
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/scripts/install-headless.ps1))) -InstallDir "$env:LOCALAPPDATA\AntigravityServer" -Version 5.0.4
+```
+
+两个安装脚本都会把二进制与 `dist/` 同级放在安装目录下，布局如下：
+
+```
+<INSTALL_DIR>/
+  antigravity-server(.exe)
+  dist/
+  VERSION
+```
+
+启动服务（headless 默认绑定 `0.0.0.0:8045`，生产环境请设置 `ABV_API_KEY`，仅本机访问可加 `ABV_BIND_LOCAL_ONLY=1`）：
+
+```bash
+ABV_API_KEY='your-key' ./antigravity-server -p 8045
+```
+
+> [!NOTE]
+> headless 二进制链接了 GTK/WebKit，Debian/Ubuntu 需先安装运行库：
+> `sudo apt-get install -y libgtk-3-0 libwebkit2gtk-4.1-0 libjavascriptcoregtk-4.1-0 libsoup-3.0-0 libgdk-pixbuf-2.0-0`
+> （用 `ldd antigravity-server | grep 'not found'` 校验，应无输出）。
+
+> [!NOTE]
+> 安装脚本仅下载与解压文件，**不会**注册任何系统服务。进程管理请使用 systemd / NSSM / 任务计划程序。
+
 > [!TIP]
 > **🧪 Beta / 预览版镜像拉取**：
 > 若需使用最新的 Beta 预发布特性，请直接指定对应的 Beta 版本 Tag（预发布版本独立发布，不会覆盖 `latest` 稳定版标签）：
@@ -304,6 +403,31 @@ env WEBKIT_DISABLE_DMABUF_RENDERER=1 ANTIGRAVITY_FORCE_WAYLAND=1 antigravity-too
 4. 应用会自动继续完成授权并保存账号；如未自动完成，可点击“我已授权，继续”手动完成。
 
 > 提示：授权链接包含一次性回调端口，请始终使用弹窗里生成的最新链接；如果授权时应用未运行或弹窗已关闭，浏览器可能会提示 `localhost refused connection`。
+
+### 🌐 代理池：一个账号一个静态 IP
+
+多个账号共用同一个出口 IP，或从机房 IP 登录，更容易被关联和风控。Antigravity Tools 可以在 **设置 → 代理设置 → 代理池** 中为每个账号绑定独立代理。
+
+1. **为每个账号准备一个代理。** 推荐合作伙伴：[ProxyLane](https://proxylane.dev/go/ag-docs-zh)（优惠码 `ANTIGRAVITY20`，8 折）。
+   - **静态住宅（ISP）IP**：租期内始终是同一个住宅 IP，适合长期养号。一个账号一个 IP，每月 $4.90 起，不限流量。
+   - **动态住宅**：按 GB 计费；为每个账号使用独立的粘性会话（最长 72 小时，会话到期或 IP 掉线后换来的新 IP 仍在同一城市）。
+2. **导入。** 点击 **导入**，每行粘贴一个代理。支持的格式：
+
+   ```text
+   socks5://user:pass@203.0.113.10:1080
+   http://user:pass@203.0.113.11:8080
+   203.0.113.12:8080:user:pass
+   ```
+
+   `host:port:user:pass` 格式（ProxyLane 静态 IP 的导出格式）会按 `http://` 导入。动态住宅为每个账号单独开一个会话，例如：
+
+   ```text
+   http://USER_c_US_city_Chicago_s_acc01_ttl_72h:PASS@us.gw.proxylane.dev:10000
+   http://USER_c_US_city_Chicago_s_acc02_ttl_72h:PASS@us.gw.proxylane.dev:10000
+   ```
+
+3. **一个 IP 只给一个账号。** 编辑每个代理，把 **最大账号数** 设为 `1`，然后打开 **绑定**（🔗），把每个账号绑定到对应代理。绑定关系保存在 `proxy_pool.account_bindings` 中，重启后依然有效。
+4. **启用并检测。** 打开代理池开关，点击 **全量检测**，可用的代理会显示延迟。
 
 ### 如何接入 JeikCode? (推荐)
 [JeikCode](https://github.com/jeikl/JeikCode) 是由本项目核心维护者深度打造的现代终端 AI Coding Agent 工具，原生深度兼容本网关，实现 **95%+ 的超高 KV-Cache 缓存命中率**与深度思维链支持。
@@ -529,7 +653,7 @@ response = client.chat.completions.create(
 
 ## 📝 更新日志
 
-> 最新版本 **v5.0.4**（2026-11-20）：流式零篡改规范与调度生态稳态演进——严格遵循零正文篡改规范，彻底移除流式空思考注入假正文行为，输出标准 `finishReason: "STOP"` 与 `[DONE]` 帧并完整保全流式 Token 用量指标与日志透明度 (Fixes #4008)；流式思考截断判定精准收敛至异常中断，透传 `MAX_TOKENS` 等正常终止，增加高容量提档模型系列边界守卫 (Fixes #4006, PR #4007)；引入 `[SYSTEM MANDATE]` 权威执行锚点，消除大型 Prompt 隐身侧载下的模型降智与规则遗忘 (Ref #3997)；官方 Hub 指纹升至最新 2.33.0 (CL 1023160026) 并支持本地 binary 动态同源提取 (Fixes #3998)；Antigravity IDE 扩展无感热切号与条款声明免弹窗；Gemini 4+ 代号（Neon/Argon）动态提取与配额视图平滑迁移 (Fixes #3745)；工具 Schema 补全嵌套数组声明并支持 Object 联合类型智能合并 (Fixes #4001, PR #3878)；CacheFirst 粘性会话原地重试耗尽防死锁自动解绑与池内轮换 (Fixes #4002)；消除容量枯竭与思考降级之间的重试拉扯 (Fixes #4000)；引入长文本 KV 缓存防竞争延迟以最大化前缀命中率；收敛 403 恢复权威与测活错误透出 (Ref #3995, PR #4010)；支持在线更新与 Homebrew 双轨自由切换与通道即时联动。
+> 最新版本 **v5.0.5**（2026-12-03）：文本请求按账号主动并发与 60s 滑动窗口 RPM 限流（`TextScheduler`，支持 `ABV_TEXT_*` 环境变量与热更新）、模型账号绑定（Exclusive/Priority）、Google AI Plus 订阅识别与 `/v1/quota` 接口 (Ref #4174, Fixes #4004, #470, PR #4161)；UserToken 按模型通配符黑白名单、别名搜索与多标签管理，统一 Token 统计单调时间窗与今日真实请求数 (Fixes #1817, #3039, #4147, PR #4145, #4146, #4148, #4152, #4158)；macOS 被动 Keychain 无弹窗加固、CLI `switch -c` 会话续接与 Headless 独立安装脚本 (Fixes #4043, PR #4062, #4091, #4097, #4114, #4167)；账号列表持久化 `Claude/GPT` 配额筛选、自适应进度条与 Hub 更新提示持久化关闭 (Fixes #4166, #4171, PR #4172)。
 
 👉 **[查看完整更新日志 CHANGELOG.md →](CHANGELOG.md)**
 

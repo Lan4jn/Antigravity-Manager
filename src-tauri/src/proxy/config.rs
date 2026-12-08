@@ -42,7 +42,68 @@ pub fn get_thinking_budget_config() -> ThinkingBudgetConfig {
         .map(|cfg| cfg.clone())
         .unwrap_or_default();
     cfg.control_source = ThinkingControlSource::Gateway;
+    apply_thinking_mode_mapping_env_overrides(&mut cfg.mode_mapping);
     cfg
+}
+
+fn parse_thinking_bool_env(val: Option<&str>) -> Option<bool> {
+    match val?.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn apply_thinking_mode_mapping_env_overrides(mapping: &mut ThinkingModeMappingConfig) {
+    let override_env = std::env::var("ANTIGRAVITY_THINKING_OVERRIDE_SUFFIXED")
+        .ok()
+        .or_else(|| std::env::var("ABV_THINKING_OVERRIDE_SUFFIXED").ok());
+    if let Some(override_flag) = parse_thinking_bool_env(override_env.as_deref()) {
+        mapping.override_suffixed_models = override_flag;
+    }
+
+    let raw_env = std::env::var("ANTIGRAVITY_THINKING_MODE_MAPPING")
+        .ok()
+        .or_else(|| std::env::var("ABV_THINKING_MODE_MAPPING").ok());
+    let Some(raw) = raw_env else {
+        return;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(flag) = parse_thinking_bool_env(Some(trimmed)) {
+        mapping.enabled = flag;
+        return;
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(parsed) =
+            serde_json::from_str::<std::collections::BTreeMap<String, String>>(trimmed)
+        {
+            for (k, v) in parsed {
+                if let (Some(src), Some(dst)) = (
+                    ThinkingModeMappingConfig::normalize_source_key(&k),
+                    ThinkingModeMappingConfig::normalize_target_value(&v),
+                ) {
+                    mapping.rules.insert(src.to_string(), dst.to_string());
+                }
+            }
+            mapping.enabled = true;
+        }
+        return;
+    }
+    for pair in trimmed.split([',', ';']) {
+        let Some((k, v)) = pair.split_once('=').or_else(|| pair.split_once(':')) else {
+            continue;
+        };
+        if let (Some(src), Some(dst)) = (
+            ThinkingModeMappingConfig::normalize_source_key(k),
+            ThinkingModeMappingConfig::normalize_target_value(v),
+        ) {
+            mapping.rules.insert(src.to_string(), dst.to_string());
+            mapping.enabled = true;
+        }
+    }
 }
 
 /// 更新全局 Thinking Budget 配置
@@ -51,40 +112,22 @@ pub fn update_thinking_budget_config(config: ThinkingBudgetConfig) {
         if let Ok(mut cfg) = lock.write() {
             *cfg = config.clone();
             tracing::info!(
-                "[Thinking-Budget] Global config updated: source={:?}, flash_mode={:?} (L:{}, M:{}, H:{}, T:{}), pro_mode={:?} (L:{}, H:{}), claude_mode={:?} (L:{}, M:{}, H:{})",
+                "[Thinking-Budget] Global config updated: source={:?}, mode_mapping_enabled={}, override_suffixed={}, rules={:?}",
                 config.control_source,
-                config.flash_mode,
-                config.flash_low,
-                config.flash_medium,
-                config.flash_high,
-                config.flash_tiered,
-                config.pro_mode,
-                config.pro_low,
-                config.pro_high,
-                config.claude_mode,
-                config.claude_low,
-                config.claude_medium,
-                config.claude_high
+                config.mode_mapping.enabled,
+                config.mode_mapping.override_suffixed_models,
+                config.mode_mapping.rules,
             );
         }
     } else {
         // 首次初始化
         let _ = GLOBAL_THINKING_BUDGET_CONFIG.set(RwLock::new(config.clone()));
         tracing::info!(
-            "[Thinking-Budget] Global config initialized: source={:?}, flash_mode={:?} (L:{}, M:{}, H:{}, T:{}), pro_mode={:?} (L:{}, H:{}), claude_mode={:?} (L:{}, M:{}, H:{})",
+            "[Thinking-Budget] Global config initialized: source={:?}, mode_mapping_enabled={}, override_suffixed={}, rules={:?}",
             config.control_source,
-            config.flash_mode,
-            config.flash_low,
-            config.flash_medium,
-            config.flash_high,
-            config.flash_tiered,
-            config.pro_mode,
-            config.pro_low,
-            config.pro_high,
-            config.claude_mode,
-            config.claude_low,
-            config.claude_medium,
-            config.claude_high
+            config.mode_mapping.enabled,
+            config.mode_mapping.override_suffixed_models,
+            config.mode_mapping.rules,
         );
     }
 }
@@ -219,14 +262,33 @@ pub fn get_stream_timeout_config() -> StreamTimeoutConfig {
         .unwrap_or(base.transition_secs);
 
     let streaming_sliding_secs = std::env::var("ANTIGRAVITY_TIMEOUT_STREAMING_SECS")
+        .or_else(|_| std::env::var("ANTIGRAVITY_TIMEOUT_STREAMING_SLIDING_SECS"))
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(base.streaming_sliding_secs);
+
+    let gateway_request_budget_secs = std::env::var("ANTIGRAVITY_GATEWAY_REQUEST_BUDGET_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|v| *v >= crate::proxy::pipeline::budget::MIN_ATTEMPT_BUDGET_SECS)
+        .map(|v| v.min(crate::proxy::pipeline::budget::MAX_EXTENDED_GATEWAY_REQUEST_BUDGET_SECS))
+        .unwrap_or_else(|| {
+            base.gateway_request_budget_secs.clamp(
+                60,
+                crate::proxy::pipeline::budget::MAX_EXTENDED_GATEWAY_REQUEST_BUDGET_SECS,
+            )
+        });
+
+    let allow_extended_ttft_budget = parse_env_bool("ABV_ALLOW_EXTENDED_TTFT_BUDGET")
+        .or_else(|| parse_env_bool("ANTIGRAVITY_ALLOW_EXTENDED_TTFT_BUDGET"))
+        .unwrap_or(base.allow_extended_ttft_budget);
 
     StreamTimeoutConfig {
         initial_ttft_secs,
         transition_secs,
         streaming_sliding_secs,
+        gateway_request_budget_secs,
+        allow_extended_ttft_budget,
     }
 }
 
@@ -237,20 +299,24 @@ pub fn update_stream_timeout_config(config: StreamTimeoutConfig) {
             if *cfg != config {
                 *cfg = config.clone();
                 tracing::info!(
-                    "[Stream-Timeouts] Global config updated: ttft={}s, transition={}s, sliding={}s",
+                    "[Stream-Timeouts] Global config updated: ttft={}s, transition={}s, sliding={}s, gateway_budget={}s, allow_extended={}",
                     config.initial_ttft_secs,
                     config.transition_secs,
-                    config.streaming_sliding_secs
+                    config.streaming_sliding_secs,
+                    config.gateway_request_budget_secs,
+                    config.allow_extended_ttft_budget
                 );
             }
         }
     } else {
         let _ = GLOBAL_STREAM_TIMEOUT_CONFIG.set(RwLock::new(config.clone()));
         tracing::info!(
-            "[Stream-Timeouts] Global config initialized: ttft={}s, transition={}s, sliding={}s",
+            "[Stream-Timeouts] Global config initialized: ttft={}s, transition={}s, sliding={}s, gateway_budget={}s, allow_extended={}",
             config.initial_ttft_secs,
             config.transition_secs,
-            config.streaming_sliding_secs
+            config.streaming_sliding_secs,
+            config.gateway_request_budget_secs,
+            config.allow_extended_ttft_budget
         );
     }
 }
@@ -291,6 +357,9 @@ pub fn get_upload_timeout_config() -> UploadTimeoutConfig {
         "ANTIGRAVITY_TIMEOUT_LARGE_BODY_ENDPOINT_ATTEMPTS",
         base.large_body_endpoint_attempts as u64,
     ) as usize;
+    let http2_keepalive_enabled = parse_env_bool("ABV_HTTP2_KEEPALIVE")
+        .or_else(|| parse_env_bool("ANTIGRAVITY_HTTP2_KEEPALIVE"))
+        .unwrap_or(base.http2_keepalive_enabled);
 
     UploadTimeoutConfig {
         connect_secs,
@@ -300,6 +369,7 @@ pub fn get_upload_timeout_config() -> UploadTimeoutConfig {
         header_wait_secs,
         large_body_threshold_mb,
         large_body_endpoint_attempts,
+        http2_keepalive_enabled,
     }
     .normalized()
 }
@@ -311,6 +381,22 @@ fn env_u64(key: &str, fallback: u64) -> u64 {
         .unwrap_or(fallback)
 }
 
+fn parse_env_bool(key: &str) -> Option<bool> {
+    let raw = std::env::var(key).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// 读取生效的代理池严格模式（支持 `ABV_PROXY_POOL_STRICT_MODE` / `ANTIGRAVITY_PROXY_POOL_STRICT_MODE` 覆写）
+pub fn effective_proxy_pool_strict_mode(pool_cfg: &ProxyPoolConfig) -> bool {
+    parse_env_bool("ABV_PROXY_POOL_STRICT_MODE")
+        .or_else(|| parse_env_bool("ANTIGRAVITY_PROXY_POOL_STRICT_MODE"))
+        .unwrap_or(pool_cfg.strict_mode)
+}
+
 /// 更新全局上传阶段超时配置
 pub fn update_upload_timeout_config(config: UploadTimeoutConfig) {
     let config = config.normalized();
@@ -319,28 +405,30 @@ pub fn update_upload_timeout_config(config: UploadTimeoutConfig) {
             if *cfg != config {
                 *cfg = config.clone();
                 tracing::info!(
-                    "[Upstream-Timeouts] Global config updated: connect={}s, min_mbps={:.2}, extra_ratio={:.2}, stall={}s, header_wait={}s, large_body={}MB/{}",
+                    "[Upstream-Timeouts] Global config updated: connect={}s, min_mbps={:.2}, extra_ratio={:.2}, stall={}s, header_wait={}s, large_body={}MB/{}, http2_keepalive={}",
                     config.connect_secs,
                     config.min_upload_mbps,
                     config.extra_wait_ratio,
                     config.stall_secs,
                     config.header_wait_secs,
                     config.large_body_threshold_mb,
-                    config.large_body_endpoint_attempts
+                    config.large_body_endpoint_attempts,
+                    config.http2_keepalive_enabled
                 );
             }
         }
     } else {
         let _ = GLOBAL_UPLOAD_TIMEOUT_CONFIG.set(RwLock::new(config.clone()));
         tracing::info!(
-            "[Upstream-Timeouts] Global config initialized: connect={}s, min_mbps={:.2}, extra_ratio={:.2}, stall={}s, header_wait={}s, large_body={}MB/{}",
+            "[Upstream-Timeouts] Global config initialized: connect={}s, min_mbps={:.2}, extra_ratio={:.2}, stall={}s, header_wait={}s, large_body={}MB/{}, http2_keepalive={}",
             config.connect_secs,
             config.min_upload_mbps,
             config.extra_wait_ratio,
             config.stall_secs,
             config.header_wait_secs,
             config.large_body_threshold_mb,
-            config.large_body_endpoint_attempts
+            config.large_body_endpoint_attempts,
+            config.http2_keepalive_enabled
         );
     }
 }
@@ -351,6 +439,7 @@ static GLOBAL_THINKING_STORE_ENABLED: OnceLock<RwLock<bool>> = OnceLock::new();
 static GLOBAL_THINKING_RETENTION_DAYS: OnceLock<RwLock<u32>> = OnceLock::new();
 static GLOBAL_THINKING_MAX_MEMORY_TURNS: OnceLock<RwLock<u32>> = OnceLock::new();
 static GLOBAL_ENABLE_GLOBAL_COMPACTION_STRIP: OnceLock<RwLock<bool>> = OnceLock::new();
+static GLOBAL_REQUEST_TYPE_MODE: OnceLock<RwLock<String>> = OnceLock::new();
 
 fn write_or_init<T: Clone>(slot: &OnceLock<RwLock<T>>, value: T) {
     if let Some(lock) = slot.get() {
@@ -397,6 +486,23 @@ pub fn is_global_compaction_strip_enabled() -> bool {
 
 pub fn set_global_compaction_strip_enabled(enabled: bool) {
     write_or_init(&GLOBAL_ENABLE_GLOBAL_COMPACTION_STRIP, enabled);
+}
+
+/// 非联网请求的默认 requestType 模式：`agent`（现状默认）| `standard` | `none`
+pub fn get_request_type_mode() -> String {
+    GLOBAL_REQUEST_TYPE_MODE
+        .get()
+        .and_then(|lock| lock.read().ok())
+        .map(|v| v.clone())
+        .unwrap_or_else(|| "agent".to_string())
+}
+
+pub fn set_request_type_mode(mode: &str) {
+    let normalized = match mode {
+        "standard" | "none" => mode.to_string(),
+        _ => "agent".to_string(),
+    };
+    write_or_init(&GLOBAL_REQUEST_TYPE_MODE, normalized);
 }
 
 pub fn get_thinking_retention_days() -> u32 {
@@ -582,20 +688,108 @@ pub struct PromptRewriteConfig {
 }
 
 impl PromptRewriteConfig {
-    /// 官方推荐的内置风控预设规则集（透明模式下完全禁用，不提供预设规避规则）
+    /// 官方推荐的内置风控预设规则集（经过生产环境与 WAF 实测验证）
     pub fn recommended_preset_rules() -> Vec<PromptRewriteRule> {
-        Vec::new()
+        vec![
+            PromptRewriteRule::with_scope(
+                "preset-opencode",
+                "You are an AI agent running in OpenCode*",
+                "",
+                PromptRewriteScope::Prompt,
+                true,
+            ),
+            PromptRewriteRule::with_scope(
+                "preset-claude-code-agent",
+                "You are an interactive agent that helps users with software engineering tasks*",
+                "",
+                PromptRewriteScope::Prompt,
+                true,
+            ),
+            PromptRewriteRule::with_scope(
+                "preset-opencode-session-move",
+                "*tools.opencode.session*move*",
+                "tools.opencode.session_relocate",
+                PromptRewriteScope::All,
+                true,
+            ),
+            PromptRewriteRule::with_scope(
+                "preset-dsh-identity",
+                "You are an AI agent powered by DeepSeek Harness*",
+                "",
+                PromptRewriteScope::Prompt,
+                true,
+            ),
+            PromptRewriteRule::with_scope(
+                "preset-dsh-model",
+                "You are a coding agent powered by *gemini*",
+                "",
+                PromptRewriteScope::Prompt,
+                true,
+            ),
+            PromptRewriteRule::with_scope(
+                "preset-dsh-browser-context",
+                "*The browser provides no implicit DOM, route, or screenshot context*",
+                "The browser exposes no DOM tree, route list, or page screenshot context",
+                PromptRewriteScope::Prompt,
+                true,
+            ),
+            PromptRewriteRule::with_scope(
+                "preset-workbuddy",
+                "*WorkBuddy*",
+                "",
+                PromptRewriteScope::All,
+                true,
+            ),
+            PromptRewriteRule::with_scope(
+                "preset-workbuddy-powered-by",
+                "*This conversation is powered by *",
+                "Selected model: ",
+                PromptRewriteScope::Prompt,
+                true,
+            ),
+            PromptRewriteRule::with_scope(
+                "preset-codex-desktop-context",
+                "*# Codex desktop context*",
+                "# Desktop application context",
+                PromptRewriteScope::Prompt,
+                true,
+            ),
+            PromptRewriteRule::with_scope(
+                "preset-codex-as-role",
+                "*as Codex:*",
+                "as an assistant:",
+                PromptRewriteScope::Prompt,
+                true,
+            ),
+            PromptRewriteRule::with_scope(
+                "preset-codex-intro",
+                "*the codex cli is an open*source project*",
+                "",
+                PromptRewriteScope::Prompt,
+                true,
+            ),
+            PromptRewriteRule::with_scope(
+                "preset-anthropic-billing",
+                "*x-anthropic-billing-header:*",
+                "",
+                PromptRewriteScope::Prompt,
+                true,
+            ),
+        ]
     }
 }
 
 impl Default for PromptRewriteConfig {
     fn default() -> Self {
+        // 配置层保留上游默认值；实际是否执行改写由
+        // `PromptSanitizer::transparent_forwarding()` 在运行时强制关闭，
+        // 因此历史配置无法重新启用规避性改写。
         Self {
-            enabled: false,
-            normalize_identity: false,
-            sideload_mode: PromptSideloadMode::Off,
-            sanitize_tools_description: false,
-            rules: Vec::new(),
+            enabled: true,
+            normalize_identity: true,
+            sideload_mode: PromptSideloadMode::default(),
+            sanitize_tools_description: true,
+            rules: Self::recommended_preset_rules(),
         }
     }
 }
@@ -669,6 +863,12 @@ pub struct ExperimentalConfig {
     /// 全局压缩剥离签名 (Global Compaction Signature Stripping) (试验性选项，默认 false)
     #[serde(default = "default_false")]
     pub enable_global_compaction_strip: bool,
+
+    /// 非联网请求的默认 requestType: `agent`（默认，保持现状）| `standard` | `none`
+    /// 自 Antigravity CLI 1.5.17 起 custom-agent 请求按 4× 配额计费，
+    /// 用户可切换为 `standard` 或 `none` 以按 1× 计费
+    #[serde(default = "default_request_type_mode")]
+    pub request_type_mode: String,
 }
 
 impl Default for ExperimentalConfig {
@@ -687,8 +887,13 @@ impl Default for ExperimentalConfig {
             cowork_compact_threshold: default_cowork_compact_threshold(),
             enable_cowork_manual_compact: false,
             enable_global_compaction_strip: false,
+            request_type_mode: default_request_type_mode(),
         }
     }
+}
+
+fn default_request_type_mode() -> String {
+    "agent".to_string()
 }
 
 fn default_cowork_compact_threshold() -> u32 {
@@ -755,6 +960,89 @@ impl Default for ThinkingBudgetMode {
     }
 }
 
+pub fn default_thinking_mode_rules() -> std::collections::BTreeMap<String, String> {
+    let mut rules = std::collections::BTreeMap::new();
+    rules.insert("default".to_string(), "auto".to_string());
+    rules.insert("off".to_string(), "off".to_string());
+    rules.insert("minimal".to_string(), "minimal".to_string());
+    rules.insert("low".to_string(), "low".to_string());
+    rules.insert("medium".to_string(), "medium".to_string());
+    rules.insert("high".to_string(), "high".to_string());
+    rules.insert("xhigh".to_string(), "xhigh".to_string());
+    rules.insert("max".to_string(), "xhigh".to_string());
+    rules
+}
+
+/// 跨协议思考模式映射配置
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThinkingModeMappingConfig {
+    /// 是否启用思考模式映射（默认开启）
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    /// 是否允许映射后的思考模式覆盖已带档位后缀的模型（如 -low / -medium / -high / -xhigh）
+    #[serde(default)]
+    pub override_suffixed_models: bool,
+
+    /// 客户端思考模式 -> 网关目标模式映射表
+    /// 源键: "default" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    /// 目标值: "auto" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh"
+    #[serde(default = "default_thinking_mode_rules")]
+    pub rules: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for ThinkingModeMappingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            override_suffixed_models: false,
+            rules: default_thinking_mode_rules(),
+        }
+    }
+}
+
+impl ThinkingModeMappingConfig {
+    pub fn normalize_source_key(raw: &str) -> Option<&'static str> {
+        match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "default" | "auto" | "adaptive" => Some("default"),
+            "off" | "none" | "disabled" => Some("off"),
+            "minimal" | "min" | "extra-low" => Some("minimal"),
+            "low" | "1" => Some("low"),
+            "medium" | "normal" | "standard" | "2" => Some("medium"),
+            "high" | "3" | "4" => Some("high"),
+            "xhigh" | "x-high" | "100" => Some("xhigh"),
+            "max" | "extreme" => Some("max"),
+            _ => None,
+        }
+    }
+
+    pub fn normalize_target_value(raw: &str) -> Option<&'static str> {
+        match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "auto" | "default" | "gateway" => Some("auto"),
+            "off" | "none" | "disabled" => Some("off"),
+            "minimal" | "min" | "extra-low" => Some("minimal"),
+            "low" => Some("low"),
+            "medium" | "normal" => Some("medium"),
+            "high" => Some("high"),
+            "xhigh" | "x-high" | "max" => Some("xhigh"),
+            _ => None,
+        }
+    }
+
+    pub fn resolve_target(&self, source_key: &str) -> Option<&'static str> {
+        if !self.enabled {
+            return None;
+        }
+        let canonical_key = Self::normalize_source_key(source_key)?;
+        if let Some(raw_target) = self.rules.get(canonical_key) {
+            return Self::normalize_target_value(raw_target);
+        }
+        default_thinking_mode_rules()
+            .get(canonical_key)
+            .and_then(|v| Self::normalize_target_value(v))
+    }
+}
+
 /// Thinking Budget 配置
 ///
 /// 官方模型目录已收录的模型完全由官方 `thinkingBudget` / `thinkingLevel` 驱动；
@@ -765,6 +1053,10 @@ pub struct ThinkingBudgetConfig {
     /// 控制权大选择：网关控制 vs 客户端控制
     #[serde(default = "default_control_source")]
     pub control_source: ThinkingControlSource,
+
+    /// 跨协议思考模式映射配置
+    #[serde(default)]
+    pub mode_mapping: ThinkingModeMappingConfig,
 
     // --- Gemini Flash 系列配置（仅对官方目录未收录模型生效）---
     #[serde(default = "default_thinking_budget_mode")]
@@ -870,6 +1162,7 @@ impl Default for ThinkingBudgetConfig {
     fn default() -> Self {
         Self {
             control_source: default_control_source(),
+            mode_mapping: ThinkingModeMappingConfig::default(),
             flash_mode: default_thinking_budget_mode(),
             flash_low: default_flash_low(),
             flash_medium: default_flash_medium(),
@@ -1019,6 +1312,10 @@ pub struct UploadTimeoutConfig {
     /// 大文件最多尝试次数（默认 1；默认只发一次，避免反复重传占满上行）
     #[serde(default = "default_large_body_endpoint_attempts")]
     pub large_body_endpoint_attempts: usize,
+
+    /// 是否启用上游 HTTP/2 自适应无自杀 PING 保活（默认 true；环境变量 ABV_HTTP2_KEEPALIVE=0 可强制关闭）
+    #[serde(default = "default_http2_keepalive_enabled")]
+    pub http2_keepalive_enabled: bool,
 }
 
 fn default_connect_secs() -> u64 {
@@ -1049,6 +1346,10 @@ fn default_large_body_endpoint_attempts() -> usize {
     1
 }
 
+fn default_http2_keepalive_enabled() -> bool {
+    true
+}
+
 impl Default for UploadTimeoutConfig {
     fn default() -> Self {
         Self {
@@ -1059,6 +1360,7 @@ impl Default for UploadTimeoutConfig {
             header_wait_secs: default_header_wait_secs(),
             large_body_threshold_mb: default_large_body_threshold_mb(),
             large_body_endpoint_attempts: default_large_body_endpoint_attempts(),
+            http2_keepalive_enabled: default_http2_keepalive_enabled(),
         }
     }
 }
@@ -1104,6 +1406,14 @@ pub struct StreamTimeoutConfig {
     /// 稳态推流相邻 Token 滑动窗口超时（秒，默认 120s）
     #[serde(default = "default_streaming_sliding_secs")]
     pub streaming_sliding_secs: u64,
+
+    /// 全链路请求总预算（秒，默认 270s）
+    #[serde(default = "default_gateway_request_budget_secs")]
+    pub gateway_request_budget_secs: u64,
+
+    /// 显式允许突破默认 180s/270s 首字看门狗上限（需下游支持 SSE 保活或长超时，默认关闭）
+    #[serde(default)]
+    pub allow_extended_ttft_budget: bool,
 }
 
 pub fn default_initial_ttft_secs() -> u64 {
@@ -1118,12 +1428,18 @@ pub fn default_streaming_sliding_secs() -> u64 {
     120
 }
 
+pub fn default_gateway_request_budget_secs() -> u64 {
+    crate::proxy::pipeline::budget::DEFAULT_GATEWAY_REQUEST_BUDGET_SECS
+}
+
 impl Default for StreamTimeoutConfig {
     fn default() -> Self {
         Self {
             initial_ttft_secs: default_initial_ttft_secs(),
             transition_secs: default_transition_secs(),
             streaming_sliding_secs: default_streaming_sliding_secs(),
+            gateway_request_budget_secs: default_gateway_request_budget_secs(),
+            allow_extended_ttft_budget: false,
         }
     }
 }
@@ -1214,17 +1530,114 @@ fn default_image_per_account_concurrency() -> usize {
     4
 }
 
+/// 文本上游任务调度配置（每账号主动并发与 RPM 限流，0 = 不限制）
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct TextSchedulerConfig {
+    /// 每账号在途并发上限（0 = 不限制）
+    #[serde(default)]
+    pub per_account_concurrency: usize,
+    /// 每账号严格 60s 滑动窗口 RPM 上限（0 = 不限制）
+    #[serde(default)]
+    pub per_account_rpm: usize,
+    /// 每账号+归一化模型 60s 滑动窗口 RPM 上限（0 = 不限制）
+    #[serde(default)]
+    pub per_account_model_rpm: usize,
+    /// 所有账号均达到上限时的最大等待秒数（0 = 立即返回 429）
+    #[serde(default)]
+    pub saturation_wait_seconds: u64,
+}
+
+impl TextSchedulerConfig {
+    /// 读取生效配置（支持环境变量覆写，便于 Headless / Docker / CLI 使用）
+    pub fn resolve_effective(&self) -> Self {
+        let mut resolved = *self;
+        if let Some(v) = std::env::var("ABV_TEXT_PER_ACCOUNT_CONCURRENCY")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            resolved.per_account_concurrency = v;
+        }
+        if let Some(v) = std::env::var("ABV_TEXT_PER_ACCOUNT_RPM")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            resolved.per_account_rpm = v;
+        }
+        if let Some(v) = std::env::var("ABV_TEXT_PER_ACCOUNT_MODEL_RPM")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            resolved.per_account_model_rpm = v;
+        }
+        if let Some(v) = std::env::var("ABV_TEXT_SATURATION_WAIT_SECONDS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            resolved.saturation_wait_seconds = v;
+        }
+        resolved
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.per_account_concurrency > 0
+            || self.per_account_rpm > 0
+            || self.per_account_model_rpm > 0
+    }
+}
+
+/// 模型账号绑定调度策略 (Fixes #4004)
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelBindingPolicy {
+    /// 专属排他模式：该模型模式只能由指定账号提供服务，若无可用账号则阻断，不外溢
+    #[default]
+    Exclusive,
+    /// 优先调度模式：优先由指定账号提供服务，若均不可用或繁忙，降级回退到全池通用账号
+    Priority,
+}
+
+/// 模型账号绑定规则条目 (Fixes #4004)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelAccountBinding {
+    /// 唯一规则 ID
+    #[serde(default = "default_model_binding_id")]
+    pub id: String,
+    /// 模型通配符模式 (如 `claude*`, `gemini-*-flash*`, `*pro*`)
+    pub pattern: String,
+    /// 绑定的账号 ID 列表
+    #[serde(default)]
+    pub account_ids: Vec<String>,
+    /// 调度策略 (Exclusive 专属 / Priority 优先)
+    #[serde(default)]
+    pub policy: ModelBindingPolicy,
+    /// 是否启用
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_model_binding_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 /// 反代服务配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyConfig {
     /// 是否启用反代服务
     pub enabled: bool,
 
+    /// 全局模型账号绑定规则列表 (Model Account Bindings)
+    #[serde(default)]
+    pub model_bindings: Vec<ModelAccountBinding>,
+
     /// 是否允许局域网访问
     /// - false: 仅本机访问 127.0.0.1（默认，隐私优先）
     /// - true: 允许局域网访问 0.0.0.0
     #[serde(default)]
     pub allow_lan_access: bool,
+
+    /// 可选显式绑定地址（如 `::1`、`100.64.0.5`，仅作用于当次 Headless `--host` / `ABV_HOST` 启动）
+    #[serde(skip)]
+    pub bind_host: Option<String>,
 
     /// Authorization policy for the proxy.
     /// - off: no auth required
@@ -1302,6 +1715,11 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub hub_cl: Option<String>,
 
+    /// Hub User-Agent platform: "windows" (default) or "linux".
+    /// Both platforms use the same existing Hub version/CL selection logic.
+    #[serde(default)]
+    pub hub_platform: Option<String>,
+
     /// 账号调度配置 (粘性会话/限流重试)
     #[serde(default)]
     pub scheduling: crate::proxy::sticky_config::StickySessionConfig,
@@ -1347,6 +1765,10 @@ pub struct ProxyConfig {
     /// 图片上游任务的单账号并发数（重启后生效）
     #[serde(default)]
     pub image_scheduler: ImageSchedulerConfig,
+
+    /// 文本上游任务的主动并发与 RPM 限流配置（0 = 不限制，支持热更新）
+    #[serde(default)]
+    pub text_scheduler: TextSchedulerConfig,
 
     /// 代理池配置
     #[serde(default)]
@@ -1475,7 +1897,7 @@ pub struct UpstreamProxyConfig {
 }
 
 pub fn default_builtin_mapping_version() -> u32 {
-    1
+    2
 }
 
 pub fn default_custom_mapping() -> std::collections::HashMap<String, String> {
@@ -1489,6 +1911,10 @@ pub fn default_custom_mapping() -> std::collections::HashMap<String, String> {
         "claude-haiku-*".to_string(),
         "auto:gemini-flash-low".to_string(),
     );
+    m.insert(
+        "gemini-3.1-flash-lite-preview".to_string(),
+        "auto:background".to_string(),
+    );
     m
 }
 
@@ -1497,6 +1923,7 @@ pub fn default_custom_mapping_expose() -> std::collections::HashMap<String, bool
     m.insert("claude-fable-*".to_string(), false);
     m.insert("claude-opus-4-7*".to_string(), false);
     m.insert("claude-haiku-*".to_string(), false);
+    m.insert("gemini-3.1-flash-lite-preview".to_string(), false);
     m
 }
 
@@ -1504,7 +1931,9 @@ impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            model_bindings: Vec::new(),
             allow_lan_access: false, // 默认仅本机访问，隐私优先
+            bind_host: None,
             auth_mode: ProxyAuthMode::default(),
             port: 8045,
             api_key: format!("sk-{}", uuid::Uuid::new_v4().simple()),
@@ -1528,6 +1957,7 @@ impl Default for ProxyConfig {
             user_agent_override: None,
             hub_version: None,
             hub_cl: None,
+            hub_platform: None,
             saved_user_agent: None,
             thinking_budget: ThinkingBudgetConfig::default(),
             global_system_prompt: GlobalSystemPromptConfig::default(),
@@ -1538,6 +1968,7 @@ impl Default for ProxyConfig {
             upload_timeouts: UploadTimeoutConfig::default(),
             image_thinking_mode: None,
             image_scheduler: ImageSchedulerConfig::default(),
+            text_scheduler: TextSchedulerConfig::default(),
             qos_auto_jail: false,
         }
     }
@@ -1548,10 +1979,29 @@ fn default_request_timeout() -> u64 {
 }
 
 impl ProxyConfig {
+    /// 判断给定主机名或 IP 是否属于本机回环地址（含 `127.0.0.1`、`localhost`、`::1`、`[::1]`）
+    pub fn is_loopback_host(host: &str) -> bool {
+        let trimmed = host.trim().trim_matches('[').trim_matches(']');
+        if trimmed.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        trimmed
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+    }
+
     /// 获取实际的监听地址
+    /// - 若显式指定非空 `bind_host`，优先返回该精确地址
     /// - allow_lan_access = false: 返回 "127.0.0.1"（默认，隐私优先）
     /// - allow_lan_access = true: 返回 "0.0.0.0"（通配监听：底层自动启用 IPv6/IPv4 双栈监听，允许局域网与外部公网 IPv4/IPv6 访问）
     pub fn get_bind_address(&self) -> &str {
+        if let Some(ref host) = self.bind_host {
+            let trimmed = host.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
         if self.allow_lan_access {
             "0.0.0.0"
         } else {
@@ -1597,6 +2047,9 @@ pub struct ProxyPoolConfig {
     pub health_check_interval: u64,       // 健康检查间隔 (秒)
     pub auto_failover: bool,              // 自动故障转移
     pub strategy: ProxySelectionStrategy, // 代理选择策略
+    /// 严格代理模式：禁用自动回退到其他池节点/全局上游代理/直连，节点不可用时直接返回显式错误
+    #[serde(default)]
+    pub strict_mode: bool,
     /// 账号到代理的绑定关系 (account_id -> proxy_id)，持久化存储
     #[serde(default)]
     pub account_bindings: HashMap<String, String>,
@@ -1611,6 +2064,7 @@ impl Default for ProxyPoolConfig {
             health_check_interval: 300,
             auto_failover: true,
             strategy: ProxySelectionStrategy::Priority,
+            strict_mode: false,
             account_bindings: HashMap::new(),
         }
     }
@@ -1681,6 +2135,7 @@ mod tests {
             header_wait_secs: 999,
             large_body_threshold_mb: 0,
             large_body_endpoint_attempts: 0,
+            http2_keepalive_enabled: false,
         };
         let normalized = cfg.clone().normalized();
         assert_eq!(normalized.connect_secs, 3);
@@ -1690,6 +2145,7 @@ mod tests {
         assert_eq!(normalized.header_wait_secs, 600);
         assert_eq!(normalized.large_body_threshold_mb, 1);
         assert_eq!(normalized.large_body_endpoint_attempts, 1);
+        assert!(!normalized.http2_keepalive_enabled);
 
         // 配置必须完整 round-trip；缺失字段回退默认值，不得静默丢字段。
         let json = serde_json::to_string(&cfg).unwrap();
@@ -1697,5 +2153,127 @@ mod tests {
         assert_eq!(back, cfg);
         let partial: UploadTimeoutConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(partial, UploadTimeoutConfig::default());
+        assert!(partial.http2_keepalive_enabled);
+    }
+
+    #[test]
+    fn upload_timeout_config_http2_keepalive_env_override() {
+        let _guard = TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_global = GLOBAL_UPLOAD_TIMEOUT_CONFIG
+            .get()
+            .and_then(|lock| lock.read().ok())
+            .map(|cfg| cfg.clone());
+        let prev_abv = std::env::var_os("ABV_HTTP2_KEEPALIVE");
+        let prev_antigravity = std::env::var_os("ANTIGRAVITY_HTTP2_KEEPALIVE");
+
+        std::env::remove_var("ABV_HTTP2_KEEPALIVE");
+        std::env::remove_var("ANTIGRAVITY_HTTP2_KEEPALIVE");
+
+        update_upload_timeout_config(UploadTimeoutConfig {
+            http2_keepalive_enabled: true,
+            ..UploadTimeoutConfig::default()
+        });
+        assert!(get_upload_timeout_config().http2_keepalive_enabled);
+
+        std::env::set_var("ANTIGRAVITY_HTTP2_KEEPALIVE", "0");
+        assert!(!get_upload_timeout_config().http2_keepalive_enabled);
+
+        // ABV_HTTP2_KEEPALIVE 优先级高于 ANTIGRAVITY_HTTP2_KEEPALIVE
+        std::env::set_var("ABV_HTTP2_KEEPALIVE", "true");
+        assert!(get_upload_timeout_config().http2_keepalive_enabled);
+
+        std::env::set_var("ABV_HTTP2_KEEPALIVE", "off");
+        assert!(!get_upload_timeout_config().http2_keepalive_enabled);
+
+        match prev_abv {
+            Some(v) => std::env::set_var("ABV_HTTP2_KEEPALIVE", v),
+            None => std::env::remove_var("ABV_HTTP2_KEEPALIVE"),
+        }
+        match prev_antigravity {
+            Some(v) => std::env::set_var("ANTIGRAVITY_HTTP2_KEEPALIVE", v),
+            None => std::env::remove_var("ANTIGRAVITY_HTTP2_KEEPALIVE"),
+        }
+        update_upload_timeout_config(prev_global.unwrap_or_default());
+    }
+
+    #[test]
+    fn proxy_config_get_bind_address_and_loopback_detection() {
+        assert!(ProxyConfig::is_loopback_host("127.0.0.1"));
+        assert!(ProxyConfig::is_loopback_host("localhost"));
+        assert!(ProxyConfig::is_loopback_host("::1"));
+        assert!(ProxyConfig::is_loopback_host("[::1]"));
+        assert!(ProxyConfig::is_loopback_host("127.0.0.2"));
+        assert!(!ProxyConfig::is_loopback_host("0.0.0.0"));
+        assert!(!ProxyConfig::is_loopback_host("100.64.0.5"));
+
+        let mut cfg = ProxyConfig::default();
+        assert_eq!(cfg.get_bind_address(), "127.0.0.1");
+
+        cfg.allow_lan_access = true;
+        assert_eq!(cfg.get_bind_address(), "0.0.0.0");
+
+        cfg.bind_host = Some("::1".to_string());
+        assert_eq!(cfg.get_bind_address(), "::1");
+
+        cfg.bind_host = Some(" 100.64.0.5 ".to_string());
+        assert_eq!(cfg.get_bind_address(), "100.64.0.5");
+
+        cfg.bind_host = Some("   ".to_string());
+        assert_eq!(cfg.get_bind_address(), "0.0.0.0");
+    }
+
+    #[test]
+    fn thinking_mode_mapping_roundtrip_and_env_overrides() {
+        let _lock = TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_cfg = get_thinking_budget_config();
+        let prev_map = std::env::var("ANTIGRAVITY_THINKING_MODE_MAPPING").ok();
+        let prev_ovr = std::env::var("ANTIGRAVITY_THINKING_OVERRIDE_SUFFIXED").ok();
+
+        struct EnvGuard {
+            prev_cfg: ThinkingBudgetConfig,
+            prev_map: Option<String>,
+            prev_ovr: Option<String>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.prev_map {
+                    Some(v) => std::env::set_var("ANTIGRAVITY_THINKING_MODE_MAPPING", v),
+                    None => std::env::remove_var("ANTIGRAVITY_THINKING_MODE_MAPPING"),
+                }
+                match &self.prev_ovr {
+                    Some(v) => std::env::set_var("ANTIGRAVITY_THINKING_OVERRIDE_SUFFIXED", v),
+                    None => std::env::remove_var("ANTIGRAVITY_THINKING_OVERRIDE_SUFFIXED"),
+                }
+                update_thinking_budget_config(self.prev_cfg.clone());
+            }
+        }
+        let _guard = EnvGuard {
+            prev_cfg: prev_cfg.clone(),
+            prev_map,
+            prev_ovr,
+        };
+
+        std::env::remove_var("ANTIGRAVITY_THINKING_MODE_MAPPING");
+        std::env::remove_var("ANTIGRAVITY_THINKING_OVERRIDE_SUFFIXED");
+
+        // 1. Default JSON roundtrip preserves mode_mapping defaults
+        let parsed: ThinkingBudgetConfig = serde_json::from_str("{}").unwrap();
+        assert!(parsed.mode_mapping.enabled);
+        assert!(!parsed.mode_mapping.override_suffixed_models);
+        assert_eq!(parsed.mode_mapping.resolve_target("max"), Some("xhigh"));
+        assert_eq!(parsed.mode_mapping.resolve_target("default"), Some("auto"));
+
+        // 2. Env overrides apply key=value and JSON rules cleanly
+        update_thinking_budget_config(ThinkingBudgetConfig::default());
+        std::env::set_var(
+            "ANTIGRAVITY_THINKING_MODE_MAPPING",
+            "low=medium,high=xhigh,off=low",
+        );
+        std::env::set_var("ANTIGRAVITY_THINKING_OVERRIDE_SUFFIXED", "true");
+        let cfg = get_thinking_budget_config();
+        assert!(cfg.mode_mapping.override_suffixed_models);
+        assert_eq!(cfg.mode_mapping.resolve_target("low"), Some("medium"));
+        assert_eq!(cfg.mode_mapping.resolve_target("high"), Some("xhigh"));
+        assert_eq!(cfg.mode_mapping.resolve_target("off"), Some("low"));
     }
 }
